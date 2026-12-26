@@ -104,7 +104,10 @@ async function writeWebResponse(res: ServerResponse, response: Response): Promis
   });
   const setCookies = response.headers.getSetCookie();
   if (setCookies.length > 0) headers['set-cookie'] = setCookies;
-  res.writeHead(response.status, response.statusText, headers);
+  // An empty statusText (the usual case for a constructed Response) lets
+  // node fill in the standard reason phrase.
+  if (response.statusText) res.writeHead(response.status, response.statusText, headers);
+  else res.writeHead(response.status, headers);
   if (!response.body) {
     res.end();
     return;

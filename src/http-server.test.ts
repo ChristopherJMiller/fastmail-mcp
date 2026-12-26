@@ -86,6 +86,19 @@ describe('HTTP mode', () => {
     assert.equal(await response.text(), 'ok');
   });
 
+  it('sends standard reason phrases', async () => {
+    const { request } = await import('node:http');
+    const line = await new Promise<string>((resolve, reject) => {
+      const req = request(`${base}/mcp`, { method: 'POST' }, (res) => {
+        res.resume();
+        resolve(`${res.statusCode} ${res.statusMessage}`);
+      });
+      req.on('error', reject);
+      req.end('{}');
+    });
+    assert.equal(line, '401 Unauthorized');
+  });
+
   it('404s anything but /mcp and /healthz', async () => {
     assert.equal((await fetch(`${base}/`)).status, 404);
     assert.equal((await fetch(`${base}/mcpx`)).status, 404);
