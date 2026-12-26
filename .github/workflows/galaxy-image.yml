@@ -1,0 +1,107 @@
+name: galaxy-image
+
+# Builds the container image from the `galaxy` branch and publishes it as
+# ghcr.io/<owner>/<repo>:sha-<short commit>. The image is smoke-tested before
+# it is pushed: HTTP mode must refuse to start without OIDC_ISSUER, and the
+# process must not run as root.
+
+on:
+  push:
+    branches: [ galaxy ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: galaxy-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Typecheck (including tests)
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Test
+        run: npm test
+
+      - name: Secret & PII scan
+        run: node scripts/scan-secrets.mjs --all
+
+  image:
+    needs: test
+    # Publish only from galaxy, even when dispatched by hand from another ref.
+    if: github.ref == 'refs/heads/galaxy'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Name the image
+        run: |
+          repo="${GITHUB_REPOSITORY,,}"
+          echo "IMAGE=ghcr.io/${repo}:sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          docker build --pull \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "$IMAGE" .
+
+      - name: Smoke test - HTTP mode refuses to start without OIDC_ISSUER
+        run: |
+          set +e
+          out="$(docker run --rm -e FASTMAIL_HTTP_ADDR=:8080 -e FASTMAIL_TOOLS=files "$IMAGE" 2>&1)"
+          code=$?
+          set -e
+          printf '%s\n' "$out"
+          if [ "$code" -eq 0 ]; then
+            echo "expected a non-zero exit" >&2
+            exit 1
+          fi
+          grep -q "OIDC_ISSUER is required" <<<"$out"
+
+      - name: Smoke test - runs as non-root
+        run: |
+          uid="$(docker run --rm --entrypoint id "$IMAGE" -u)"
+          echo "uid=$uid"
+          [ "$uid" = "1000" ]
+
+      - name: Push
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USER: ${{ github.actor }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+          docker push "$IMAGE"
+          ref="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
+          echo "Pushed $IMAGE ($ref)"
+          {
+            echo "### Image"
+            echo
+            echo "\`${IMAGE}@${ref#*@}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

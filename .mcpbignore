@@ -35,3 +35,7 @@
 /AGENTS.md
 /CLAUDE.md
 /.secret-scan-local.txt.example
+
+# Container build files
+/Dockerfile
+/.dockerignore
