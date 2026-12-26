@@ -6,6 +6,7 @@ import { JmapClient, PostSendCleanupError } from './jmap-client.js';
 import { ContactsCalendarClient } from './contacts-calendar.js';
 import { CalDAVCalendarClient } from './caldav-client.js';
 import { WebDAVFilesClient } from './webdav-files-client.js';
+import { HiddenPathError, parseHiddenPaths } from './webdav-paths.js';
 import { validateHttpsUrl } from './url-validation.js';
 import { redactBearerTokens, registerSecret } from './coerce.js';
 import { formatPostSendCleanupWarning } from './error-format.js';
@@ -136,13 +137,26 @@ function initializeWebDAVClient(): WebDAVFilesClient | null {
 
   if (!baseUrl || !username || !password) return null;
 
+  // Register before anything can fail, so no error built from here on can
+  // echo a credential: the password, the username, and the Basic blob made
+  // from them (in case a header value is ever echoed without its scheme).
+  registerSecret(password);
+  registerSecret(username);
+  registerSecret(Buffer.from(`${username}:${password}`).toString('base64'));
+
   // The base URL is server config, never a tool argument — tools may only
   // supply relative paths beneath it. HTTPS-only, no embedded credentials.
   validateHttpsUrl(baseUrl, 'FASTMAIL_WEBDAV_URL');
-  registerSecret(password);
-  registerSecret(username);
 
-  webdavClient = new WebDAVFilesClient({ baseUrl, username, password });
+  // Paths no WebDAV operation may touch, enforced in the client's resolver.
+  const hiddenPaths = parseHiddenPaths(findEnvValue([
+    'FASTMAIL_WEBDAV_HIDDEN_PATHS',
+    'USER_CONFIG_FASTMAIL_WEBDAV_HIDDEN_PATHS',
+    'USER_CONFIG_fastmail_webdav_hidden_paths',
+    'fastmail_webdav_hidden_paths',
+  ]).value);
+
+  webdavClient = new WebDAVFilesClient({ baseUrl, username, password, hiddenPaths });
   return webdavClient;
 }
 
@@ -224,6 +238,11 @@ function registerToolHandlers(instance: Server): void {
         const safe = redactBearerTokens(error.message);
         if (safe === error.message) throw error;
         throw new ProtocolError((error as any).code ?? ProtocolErrorCode.InternalError, safe);
+      }
+      if (error instanceof HiddenPathError) {
+        // Always the same fixed sentence, whatever the tool and whether or not
+        // the path exists.
+        throw new ProtocolError(ProtocolErrorCode.InvalidParams, error.message);
       }
       const raw = error instanceof Error ? error.message : String(error);
       throw new ProtocolError(

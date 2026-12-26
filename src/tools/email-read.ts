@@ -708,6 +708,9 @@ export async function handleEmailReadTool(name: string, args: any, ctx: ToolCont
       if (!dav) {
         throw new ProtocolError(ProtocolErrorCode.InvalidRequest, 'WebDAV storage not configured. Set FASTMAIL_WEBDAV_URL, FASTMAIL_WEBDAV_USERNAME, and FASTMAIL_WEBDAV_PASSWORD (for Fastmail Files use https://myfiles.fastmail.com/ with a Files-scoped app password).');
       }
+      // Validate the destination (shape and hidden paths) before downloading
+      // anything; uploadBuffer resolves it again through the same resolver.
+      dav.resolvePath(remotePath);
       const { buffer, type, name: attachmentName } = await client.fetchAttachmentBuffer(emailId, attachmentId);
       const result = await dav.uploadBuffer(buffer, remotePath, {
         contentType: type,

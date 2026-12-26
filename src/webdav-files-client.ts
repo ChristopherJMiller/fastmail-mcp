@@ -1,5 +1,6 @@
 import { createObject, davRequest, getBasicAuthHeaders } from 'tsdav';
 import { noRedirectFetch } from './safe-fetch.js';
+import { HiddenPathError, HiddenPaths } from './webdav-paths.js';
 
 /**
  * Minimal WebDAV file-storage client for saving attachments to cloud storage
@@ -14,12 +15,18 @@ import { noRedirectFetch } from './safe-fetch.js';
  * which is validated segment-by-segment and encoded AFTER validation — a
  * prompt-injected caller cannot redirect uploads to another host or smuggle
  * traversal sequences through percent-encoding.
+ *
+ * Every operation resolves its path through resolvePath(), the single place
+ * where FASTMAIL_WEBDAV_HIDDEN_PATHS is enforced. Any operation added later
+ * (including MOVE/COPY, whose destinations need the same check) must too.
  */
 
 export interface WebDAVConfig {
   baseUrl: string; // validated HTTPS collection URL, normalized to trailing slash
   username: string;
   password: string;
+  /** Paths no operation may touch (see webdav-paths.ts). */
+  hiddenPaths?: HiddenPaths;
 }
 
 /**
@@ -103,6 +110,7 @@ export function filesAvailabilitySection(configured: boolean, errorNote?: string
 export class WebDAVFilesClient {
   private config: WebDAVConfig;
   private headers: Record<string, string>;
+  private hidden: HiddenPaths;
   // Instance-held so tests can inject mocks, mirroring the caldav-client
   // test idiom of swapping the underlying transport.
   private dav = { createObject, davRequest };
@@ -113,6 +121,30 @@ export class WebDAVFilesClient {
       baseUrl: config.baseUrl.endsWith('/') ? config.baseUrl : `${config.baseUrl}/`,
     };
     this.headers = getBasicAuthHeaders({ username: config.username, password: config.password });
+    this.hidden = config.hiddenPaths ?? new HiddenPaths();
+  }
+
+  /**
+   * The one path resolver: validate a caller-supplied relative path into
+   * segments and refuse hidden paths. Every WebDAV operation goes through it,
+   * and builds its URL only from what it returns. `allowBase` lets read
+   * operations name the base itself with the empty path.
+   *
+   * The hidden check runs on the raw input as well as on the validated
+   * segments, so a hidden path spelled in a way the validator rejects (say
+   * "./Hidden") still gets the uniform not-available answer.
+   */
+  resolvePath(path: string, options: { allowBase?: boolean } = {}): string[] {
+    if (options.allowBase && path === '') return [];
+    if (typeof path === 'string' && this.hidden.isHidden(path)) throw new HiddenPathError();
+    const segments = sanitizeRemotePath(path);
+    if (this.hidden.isHidden(segments)) throw new HiddenPathError();
+    return segments;
+  }
+
+  /** Whether a path (e.g. one read back from a listing) is hidden. */
+  isHidden(segments: readonly string[]): boolean {
+    return this.hidden.isHidden(segments);
   }
 
   /** Build the target URL from validated segments — the only URL constructor. */
@@ -155,7 +187,7 @@ export class WebDAVFilesClient {
     remotePath: string,
     options: { contentType?: string; overwrite?: boolean; createParents?: boolean } = {},
   ): Promise<{ savedPath: string; host: string; bytes: number; contentType: string }> {
-    const segments = sanitizeRemotePath(remotePath);
+    const segments = this.resolvePath(remotePath);
     const contentType = options.contentType || 'application/octet-stream';
 
     // Explicit existence pre-check when not overwriting. The PUT below also
