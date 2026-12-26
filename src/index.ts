@@ -264,6 +264,7 @@ export const server = createServer();
  * nothing changes: clients stay lazy, as they always were.
  */
 export function preflightToolConfig(groups: ReadonlySet<ToolGroup>, strict: boolean): void {
+  if (!strict) return;
   if (jmapRequired(groups)) {
     const hasToken = Boolean(findEnvValue([
       'FASTMAIL_API_TOKEN',
@@ -271,15 +272,30 @@ export function preflightToolConfig(groups: ReadonlySet<ToolGroup>, strict: bool
       'USER_CONFIG_fastmail_api_token',
       'fastmail_api_token',
     ]).value);
-    if (!strict) return;
-    if (hasToken) {
-      initializeClient();
-    } else {
+    if (!hasToken) {
       throw new ConfigError(
         'FASTMAIL_API_TOKEN is required: an enabled tool group uses JMAP. '
-        + 'Set FASTMAIL_TOOLS to groups that do not (for example calendar) to run without it.',
+        + 'Set FASTMAIL_TOOLS to groups that do not (for example files or calendar) to run without it.',
       );
     }
+    try {
+      initializeClient();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new ConfigError(`JMAP configuration is invalid: ${redactBearerTokens(reason)}`);
+    }
+  }
+  let dav: WebDAVFilesClient | null;
+  try {
+    dav = initializeWebDAVClient();
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new ConfigError(`WebDAV configuration is invalid: ${redactBearerTokens(reason)}`);
+  }
+  if (groups.has('files') && !dav) {
+    throw new ConfigError(
+      'FASTMAIL_WEBDAV_URL, FASTMAIL_WEBDAV_USERNAME and FASTMAIL_WEBDAV_PASSWORD are required by the files tool group.',
+    );
   }
 }
 

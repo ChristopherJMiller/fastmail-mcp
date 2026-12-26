@@ -181,7 +181,7 @@ describe('filesAvailabilitySection', () => {
   it('reports available with no guide when configured and healthy', () => {
     const s = filesAvailabilitySection(true);
     assert.equal(s.available, true);
-    assert.deepEqual(s.functions, ['save_attachment_to_webdav']);
+    assert.deepEqual(s.functions, ['save_attachment_to_webdav', 'list_files', 'stat_file', 'read_file', 'find_files']);
     assert.equal(s.enablementGuide, null);
     assert.match(s.note, /configured/);
   });

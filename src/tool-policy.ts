@@ -62,6 +62,10 @@ const READ_ONLY_TOOLS = [
   'get_mailbox_stats',
   'get_account_summary',
   'check_function_availability',
+  'list_files',
+  'stat_file',
+  'read_file',
+  'find_files',
 ];
 
 const ADDITIVE_TOOLS = [

@@ -8,6 +8,7 @@ import { getEmailWriteToolDefinitions, handleEmailWriteTool } from './email-writ
 import { getContactToolDefinitions, handleContactTool } from './contacts.js';
 import { getCalendarToolDefinitions, handleCalendarTool } from './calendar.js';
 import { getSystemToolDefinitions, handleSystemTool } from './system.js';
+import { getFileToolDefinitions, handleFileTool } from './files.js';
 
 type ToolHandler = (name: string, args: any, ctx: ToolContext) => Promise<ToolResult | null>;
 
@@ -30,6 +31,8 @@ const GROUPS = {
   calendar: { definitions: getCalendarToolDefinitions, handler: handleCalendarTool, needsJmap: false },
   // check_function_availability reads the JMAP session.
   system: { definitions: getSystemToolDefinitions, handler: handleSystemTool, needsJmap: true },
+  // Read-only WebDAV file tools.
+  files: { definitions: getFileToolDefinitions, handler: handleFileTool, needsJmap: false },
 } satisfies Record<string, ToolGroupSpec>;
 
 export type ToolGroup = keyof typeof GROUPS;
