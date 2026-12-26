@@ -1,12 +1,11 @@
 name: galaxy-image
 
-# Builds the container image from the `galaxy` branch and publishes it as
-# ghcr.io/<owner>/<repo>-galaxy:sha-<short commit>. The image is smoke-tested before
-# it is pushed: HTTP mode must refuse to start without OIDC_ISSUER, and the
-# process must not run as root.
-#
-# The `-galaxy` suffix: ghcr.io/<owner>/fastmail-mcp already exists as a package
-# not linked to this fork, so this repo's token cannot write to it.
+# Tests the `galaxy` branch, then builds the container image and smoke-tests
+# it: HTTP mode must refuse to start without OIDC_ISSUER, and the process must
+# not run as root. It does NOT publish. GitHub Container Registry refused this
+# fork's workflow token at the manifest push (2026-12-26, under two package
+# names), so the image is built and published from a pinned commit of this
+# branch by luma-homeops' fastmail-files-mcp workflow instead.
 
 on:
   push:
@@ -53,20 +52,15 @@ jobs:
 
   image:
     needs: test
-    # Publish only from galaxy, even when dispatched by hand from another ref.
-    if: github.ref == 'refs/heads/galaxy'
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Name the image
-        run: |
-          repo="${GITHUB_REPOSITORY,,}"
-          echo "IMAGE=ghcr.io/${repo}-galaxy:sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+      - name: Name the image (local only; never pushed)
+        run: echo "IMAGE=fastmail-mcp:sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
 
       - name: Build
         run: |
@@ -93,18 +87,3 @@ jobs:
           uid="$(docker run --rm --entrypoint id "$IMAGE" -u)"
           echo "uid=$uid"
           [ "$uid" = "1000" ]
-
-      - name: Push
-        env:
-          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REGISTRY_USER: ${{ github.actor }}
-        run: |
-          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
-          docker push "$IMAGE"
-          ref="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
-          echo "Pushed $IMAGE ($ref)"
-          {
-            echo "### Image"
-            echo
-            echo "\`${IMAGE}@${ref#*@}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
