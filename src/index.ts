@@ -10,23 +10,19 @@ import { validateHttpsUrl } from './url-validation.js';
 import { redactBearerTokens, registerSecret } from './coerce.js';
 import { formatPostSendCleanupWarning } from './error-format.js';
 import { findEnvValue, type ToolContext } from './tools/context.js';
-import { buildToolDefinitions, dispatchToolCall } from './tools/index.js';
+import {
+  buildToolDefinitions,
+  dispatchToolCall,
+  enabledToolGroups,
+  jmapRequired,
+  toolGroupsExplicit,
+  type ToolGroup,
+} from './tools/index.js';
+import { ConfigError } from './config.js';
 import { pathToFileURL } from 'node:url';
 import { realpathSync } from 'node:fs';
 
 export const SERVER_VERSION = '1.17.3';
-
-export const server = new Server(
-  {
-    name: 'fastmail-mcp',
-    version: SERVER_VERSION,
-  },
-  {
-    capabilities: {
-      tools: {},
-    },
-  }
-);
 
 let jmapClient: JmapClient | null = null;
 let contactsCalendarClient: ContactsCalendarClient | null = null;
@@ -158,70 +154,133 @@ const toolContext: ToolContext = {
   getWebDAVClient: initializeWebDAVClient,
 };
 
-server.setRequestHandler('tools/list', async () => ({
-  tools: buildToolDefinitions(),
-}));
-
-server.setRequestHandler('tools/call', async (request) => {
-  const { name, arguments: args } = request.params;
-
-  try {
-    const toolDef = buildToolDefinitions().find((tool) => tool.name === name);
-    if (!toolDef) {
-      throw new ProtocolError(ProtocolErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+/**
+ * Build a server instance with the tool handlers registered. stdio serves one
+ * instance for the life of the process; HTTP mode builds one per request
+ * (stateless). The Fastmail clients above are shared by every instance.
+ */
+export function createServer(): Server {
+  const instance = new Server(
+    {
+      name: 'fastmail-mcp',
+      version: SERVER_VERSION,
+    },
+    {
+      capabilities: {
+        tools: {},
+      },
     }
-    if (args !== undefined && args !== null && (typeof args !== 'object' || Array.isArray(args))) {
-      throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Arguments for tool '${name}' must be an object.`);
-    }
-    const allowedParams = new Set(Object.keys(toolDef.inputSchema?.properties ?? {}));
-    for (const key of Object.keys((args ?? {}) as Record<string, unknown>)) {
-      if (!allowedParams.has(key)) {
-        throw new ProtocolError(
-          ProtocolErrorCode.InvalidParams,
-          `Unknown parameter '${key}' for tool '${name}'. Allowed parameters: ${[...allowedParams].join(', ') || '(none)'}.`,
-        );
+  );
+  registerToolHandlers(instance);
+  return instance;
+}
+
+function registerToolHandlers(instance: Server): void {
+  instance.setRequestHandler('tools/list', async () => ({
+    tools: buildToolDefinitions(),
+  }));
+
+  instance.setRequestHandler('tools/call', async (request) => {
+    const { name, arguments: args } = request.params;
+
+    try {
+      const groups = enabledToolGroups();
+      const toolDef = buildToolDefinitions(groups).find((tool) => tool.name === name);
+      if (!toolDef) {
+        throw new ProtocolError(ProtocolErrorCode.MethodNotFound, `Unknown tool: ${name}`);
       }
-    }
+      if (args !== undefined && args !== null && (typeof args !== 'object' || Array.isArray(args))) {
+        throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Arguments for tool '${name}' must be an object.`);
+      }
+      const allowedParams = new Set(Object.keys(toolDef.inputSchema?.properties ?? {}));
+      for (const key of Object.keys((args ?? {}) as Record<string, unknown>)) {
+        if (!allowedParams.has(key)) {
+          throw new ProtocolError(
+            ProtocolErrorCode.InvalidParams,
+            `Unknown parameter '${key}' for tool '${name}'. Allowed parameters: ${[...allowedParams].join(', ') || '(none)'}.`,
+          );
+        }
+      }
 
-    initializeClient();
+      // The JMAP token is required whenever an enabled group talks JMAP (always,
+      // with FASTMAIL_TOOLS unset), exactly as before groups existed.
+      if (jmapRequired(groups)) initializeClient();
 
-    return await dispatchToolCall(name, args as Record<string, unknown> | undefined, toolContext);
-  } catch (error) {
-    if (error instanceof PostSendCleanupError) {
-      // The message was already accepted for delivery. Surface this as a
-      // tool-result warning (not a generic failure, which invites a resend).
-      return {
-        content: [{ type: 'text', text: formatPostSendCleanupWarning(error.message) }],
-        isError: true,
-      };
+      return await dispatchToolCall(name, args as Record<string, unknown> | undefined, toolContext, groups);
+    } catch (error) {
+      if (error instanceof PostSendCleanupError) {
+        // The message was already accepted for delivery. Surface this as a
+        // tool-result warning (not a generic failure, which invites a resend).
+        return {
+          content: [{ type: 'text', text: formatPostSendCleanupWarning(error.message) }],
+          isError: true,
+        };
+      }
+      if (error instanceof ProtocolError) {
+        // Redact defensively even on the ProtocolError path — in-file
+        // ProtocolErrors are static today, but this makes redaction a single
+        // choke point so a future error built from dynamic content can't slip a
+        // secret through.
+        const safe = redactBearerTokens(error.message);
+        if (safe === error.message) throw error;
+        throw new ProtocolError((error as any).code ?? ProtocolErrorCode.InternalError, safe);
+      }
+      const raw = error instanceof Error ? error.message : String(error);
+      throw new ProtocolError(
+        ProtocolErrorCode.InternalError,
+        `Tool execution failed: ${redactBearerTokens(raw)}`
+      );
     }
-    if (error instanceof ProtocolError) {
-      // Redact defensively even on the ProtocolError path — in-file
-      // ProtocolErrors are static today, but this makes redaction a single
-      // choke point so a future error built from dynamic content can't slip a
-      // secret through.
-      const safe = redactBearerTokens(error.message);
-      if (safe === error.message) throw error;
-      throw new ProtocolError((error as any).code ?? ProtocolErrorCode.InternalError, safe);
+  });
+}
+
+export const server = createServer();
+
+/**
+ * Check, before serving anything, the configuration the enabled tool groups
+ * need. `strict` is set when the operator named the groups (FASTMAIL_TOOLS)
+ * or runs HTTP mode: a missing credential is then a startup error rather than
+ * a failure on first use, and clients are initialized here so their secrets
+ * are registered for redaction before any request arrives. Without `strict`
+ * nothing changes: clients stay lazy, as they always were.
+ */
+export function preflightToolConfig(groups: ReadonlySet<ToolGroup>, strict: boolean): void {
+  if (jmapRequired(groups)) {
+    const hasToken = Boolean(findEnvValue([
+      'FASTMAIL_API_TOKEN',
+      'USER_CONFIG_FASTMAIL_API_TOKEN',
+      'USER_CONFIG_fastmail_api_token',
+      'fastmail_api_token',
+    ]).value);
+    if (!strict) return;
+    if (hasToken) {
+      initializeClient();
+    } else {
+      throw new ConfigError(
+        'FASTMAIL_API_TOKEN is required: an enabled tool group uses JMAP. '
+        + 'Set FASTMAIL_TOOLS to groups that do not (for example calendar) to run without it.',
+      );
     }
-    const raw = error instanceof Error ? error.message : String(error);
-    throw new ProtocolError(
-      ProtocolErrorCode.InternalError,
-      `Tool execution failed: ${redactBearerTokens(raw)}`
-    );
   }
-});
+}
 
 async function runServer() {
+  const groups = enabledToolGroups();
+  preflightToolConfig(groups, toolGroupsExplicit());
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error('Fastmail MCP server running on stdio');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  runServer().catch(() => {
-    // Avoid logging raw error objects to prevent accidental PII leakage
-    console.error('Fastmail MCP server failed to start');
+  runServer().catch((error) => {
+    // Avoid logging raw error objects to prevent accidental PII leakage.
+    // ConfigError messages name settings only, so they are safe to print.
+    if (error instanceof ConfigError) {
+      console.error(`Fastmail MCP server failed to start: ${redactBearerTokens(error.message)}`);
+    } else {
+      console.error('Fastmail MCP server failed to start');
+    }
     process.exit(1);
   });
 }
