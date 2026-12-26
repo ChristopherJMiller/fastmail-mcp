@@ -1,6 +1,6 @@
 # Fastmail MCP Server (Unofficial)
 
-An **unofficial** Model Context Protocol (MCP) server that provides access to the Fastmail API, enabling AI assistants to interact with email, contacts, and calendar data.
+An **unofficial** Model Context Protocol (MCP) server that provides access to the Fastmail API, enabling AI assistants to interact with email, contacts, calendar data, and files in WebDAV storage (such as Fastmail Files).
 
 > **Disclaimer:** This is a community project. It is **not affiliated with, endorsed by, or supported by Fastmail**. "Fastmail" is a trademark of Fastmail Pty Ltd; it is used here only to describe compatibility with their public JMAP/CalDAV/WebDAV APIs. Use at your own risk under the terms of the project license.
 
@@ -33,6 +33,16 @@ An **unofficial** Model Context Protocol (MCP) server that provides access to th
 - List, get, create, update, and delete calendar events (via CalDAV)
 - All-day and timed events, participants, recurrence-aware updates
 
+### File Operations (WebDAV, read-only)
+- List folders, stat and read files, and find files by name in Fastmail Files or any WebDAV server
+- Text up to 1 MiB with charset handling, images as image content, metadata for other binaries
+- Hide chosen folders from every WebDAV operation (`FASTMAIL_WEBDAV_HIDDEN_PATHS`)
+
+### Deployment Options
+- stdio (default) for desktop MCP clients
+- Streamable HTTP (`FASTMAIL_HTTP_ADDR`) behind OIDC bearer-token checks, for remote clients
+- Expose only some tool groups (`FASTMAIL_TOOLS`); the JMAP API token is needed only by the groups that use it
+
 ### Label vs Move Operations
 - **move_email/bulk_move**: Replaces ALL mailboxes for an email (folder behavior)
 - **add_labels/remove_labels**: Adds/removes SPECIFIC mailboxes while preserving others (label behavior)
@@ -46,7 +56,7 @@ An **unofficial** Model Context Protocol (MCP) server that provides access to th
 ### Prerequisites
 - Node.js 22 LTS or newer (22, 24, or 26)
 - A Fastmail account with API access
-- Fastmail API token
+- Fastmail API token (not needed when `FASTMAIL_TOOLS` enables only groups that do not use JMAP, such as `files` or `calendar`; see [Tool groups](#tool-groups-fastmail_tools))
 
 ### Installation
 
@@ -104,6 +114,72 @@ For development with auto-reload:
 npm run dev
 ```
 
+### Tool groups (`FASTMAIL_TOOLS`)
+
+Tools are grouped by area. `FASTMAIL_TOOLS` takes a comma-separated list of groups and exposes only those: `tools/list` shows only their tools, and `tools/call` treats every other tool as unknown.
+
+| Group | Tools | Needs |
+|---|---|---|
+| `email-read` | mailbox, read, search, thread, attachment and statistics tools, `save_attachment_to_webdav` | API token |
+| `email-write` | send, reply, draft, mark, move, label, delete and bulk tools | API token |
+| `contacts` | contact tools | API token |
+| `calendar` | calendar tools | CalDAV credentials |
+| `system` | `check_function_availability`, `test_bulk_operations` | API token |
+| `files` | `list_files`, `stat_file`, `read_file`, `find_files` | WebDAV credentials |
+
+```bash
+# Only the read-only file tools; no JMAP API token needed:
+export FASTMAIL_TOOLS="files"
+```
+
+- Unset (or blank) means every group, which is the behaviour from before the setting existed. The API token is then required on every call, as before.
+- An unknown group name stops startup.
+- With `FASTMAIL_TOOLS` set, `FASTMAIL_API_TOKEN` is required only if an enabled group needs it, and missing credentials for an enabled group are a startup error instead of a failure on first use.
+
+### HTTP mode (Streamable HTTP)
+
+Set `FASTMAIL_HTTP_ADDR` to serve MCP over [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http) instead of stdio, for remote MCP clients:
+
+| Path | |
+|---|---|
+| `/mcp` | the MCP endpoint; every request needs a valid bearer token |
+| `/healthz` | `GET` returns `200 ok` without authentication, for health probes |
+
+Serving is stateless: each request gets a fresh server instance, no session id is issued, and `GET`/`DELETE` on `/mcp` answer `405`. Both the 2026-07-28 protocol and 2025-era clients are served.
+
+HTTP mode **verifies every token itself** and has no switch that turns this off. It needs an OpenID Connect provider that issues signed JWT access tokens (for example Dex), and refuses to start unless all three of these are set:
+
+```bash
+export FASTMAIL_HTTP_ADDR=":8080"                    # or "127.0.0.1:8080", "[::1]:8080"
+export OIDC_ISSUER="https://login.example.com"       # HTTPS; discovery and JWKS come from here
+export EXPECTED_CLIENT_ID="mcp-files"                # the OAuth client tokens must be minted for
+export ALLOWED_EMAILS_FILE="/etc/fastmail-mcp/emails" # who may use the server
+```
+
+A request is served only if its `Authorization: Bearer` token:
+
+- is signed by a key in the issuer's JWKS (found through `${OIDC_ISSUER}/.well-known/openid-configuration`, which must name the same issuer; asymmetric algorithms only). Keys are cached and refetched when a token names an unknown `kid`, at most every 30 seconds;
+- has `iss` equal to `OIDC_ISSUER` and an `exp` that has not passed;
+- was minted for `EXPECTED_CLIENT_ID`: the token's client (its single `aud`, or `azp` when `aud` lists several) must equal it, and `aud` must contain it;
+- carries an `email` listed in `ALLOWED_EMAILS_FILE`, with `email_verified` not false. The file has one address per line; `#` starts a comment; matching ignores case. It is re-read every minute; if a re-read fails, nobody is admitted until it succeeds.
+
+Anything else gets `401` with `WWW-Authenticate: Bearer`. The response does not say why; the reason is logged. Startup also fails if the allowlist cannot be read or is empty, if discovery fails, or if an enabled tool group lacks its credentials.
+
+The server does not run an OAuth authorization server or publish protected-resource metadata; put it behind a gateway that does, or point clients at your provider directly. Request bodies over 1 MiB get `413`.
+
+### Container image
+
+The `Dockerfile` builds a small image that runs as a non-root user and listens on port 8080 when `FASTMAIL_HTTP_ADDR=:8080` is set:
+
+```bash
+docker build -t fastmail-mcp .
+docker run --rm -p 8080:8080 \
+  -e FASTMAIL_HTTP_ADDR=:8080 -e FASTMAIL_TOOLS=files \
+  -e OIDC_ISSUER=... -e EXPECTED_CLIENT_ID=... -e ALLOWED_EMAILS_FILE=/run/emails \
+  -e FASTMAIL_WEBDAV_URL=https://myfiles.fastmail.com/ -e FASTMAIL_WEBDAV_USERNAME=... -e FASTMAIL_WEBDAV_PASSWORD=... \
+  -v "$PWD/emails:/run/emails:ro" fastmail-mcp
+```
+
 ### Run from a clone
 
 ```bash
@@ -138,7 +214,7 @@ You can install this server as an MCP Bundle (MCPB) for Claude Desktop using the
 
 3. Use any of the tools (e.g. `get_recent_emails`).
 
-## Available Tools (51 Default; 52 with `FASTMAIL_ENABLE_TEST_TOOLS`)
+## Available Tools (55 Default; 56 with `FASTMAIL_ENABLE_TEST_TOOLS`)
 
 **Response shape for list/search tools:** the query tools (`list_emails`, `list_emails_metadata`, `search_emails`, `search_emails_metadata`, `get_recent_emails`, `advanced_search`, `advanced_search_metadata`, `list_contacts`, `search_contacts`) return a `{"total", "items"}` JSON envelope — `total` is the server-reported match count, `items` the returned page. When the server reports no total, a bare array is returned. Email results include `mailboxIds` and resolved `mailboxPaths` (e.g. `["Gillhome.org/Catch-All"]`), strip invisible Fastmail padding characters from `preview` and collapse/trim whitespace, drop null/undefined fields, and omit internal `$x-*` keywords. When an unscoped search returns no results but matching messages exist in Trash/Spam, the envelope includes a `notes` array explaining how many were hidden and how to include them (`includeTrashSpam: true`).
 
@@ -277,6 +353,19 @@ Unknown tool parameters are rejected with `InvalidParams` rather than silently i
 - **Recurring events**: Only "all events" modification is supported (master VEVENT). "This event only" or "this and future events" are not supported. Changing start/end on recurring events with exception overrides requires `confirmRecurring: true` — orphaned exceptions are pruned to prevent server errors. Deleting a recurring event also requires `confirmRecurring: true` because it removes the entire series.
 - **Attendee parameters**: RSVP, ROLE, CUTYPE and other attendee parameters are parsed on read but not settable on create/update — only `email` and `name` are accepted.
 
+### File Tools (WebDAV, read-only)
+
+These tools read the storage configured with `FASTMAIL_WEBDAV_*` (see [WebDAV file storage](#webdav-file-storage-optional)). Paths are relative to the configured base URL (for Fastmail, the root of Files); `""` or `"/"` is the base itself, and surrounding slashes are ignored. All four are annotated read-only.
+
+- **list_files**: List a folder: each entry's `name`, `path`, `type` (`file` or `directory`), `size`, `modified`, `etag` and `contentType`. Directories come first. At most 1,000 entries; `truncated` says whether there were more. Directories report no size or etag.
+  - Parameters: `path` (optional, default the base)
+- **stat_file**: Metadata for one file or folder.
+  - Parameters: `path` (required)
+- **read_file**: Read a file. Text is returned up to 1 MiB (longer files are cut and flagged `truncated`), decoded by byte-order mark, declared charset, UTF-8, then windows-1252. PNG, JPEG, GIF and WebP images up to 4 MiB are returned as MCP image content. Other binary files (PDF, archives, media, ...) return metadata and `binary file not shown`, and are not downloaded. Files of unknown type are sniffed.
+  - Parameters: `path` (required)
+- **find_files**: Find entries by name below a folder. The glob is matched case-insensitively against each entry's name, or against its path relative to the starting folder when the glob contains `/`. Supports `*`, `**`, `?`, `[abc]`, `[!abc]` and `{a,b}`. The walk (`PROPFIND Depth: 1`, breadth-first) is bounded by depth 8, 5,000 entries, 1,000 matches and 20 seconds; `truncated` and `truncatedBy` report any bound that cut it short.
+  - Parameters: `glob` (required), `path` (optional, default the base)
+
 ### Identity & Testing Tools
 
 - **list_identities**: List sending identities (email addresses that can be used for sending)
@@ -338,6 +427,22 @@ export FASTMAIL_WEBDAV_PASSWORD="app-password-with-files-scope"
 ```
 
 The URL must be HTTPS. Note: Fastmail Files ignores the WebDAV `If-None-Match` precondition, so the tool performs an explicit existence check before non-overwrite uploads.
+
+The same settings serve the read-only [file tools](#file-tools-webdav-read-only).
+
+#### Hidden paths
+
+`FASTMAIL_WEBDAV_HIDDEN_PATHS` is a comma-separated list of paths, relative to the base, that no WebDAV operation may touch, for example a folder another tool manages:
+
+```bash
+export FASTMAIL_WEBDAV_HIDDEN_PATHS="Notes,Archive/Private"
+```
+
+- **Listings** omit hidden entries, and `find_files` never walks into them.
+- **Direct access** to a hidden path, or anything below it, fails with `This path is not available through this connector.` before any request is sent, whatever the tool (`save_attachment_to_webdav` included) and whether or not the path exists. No tool shows content, size or existence below it.
+- **Matching** is on normalised segments: percent-decoded (repeatedly), Unicode NFC, case-folded, and trimmed of surrounding whitespace and trailing dots, because a server may treat such variants as one name (Fastmail Files is case-insensitive). So `notes`, `NOTES/`, `./Notes` and `%4Eotes` are all hidden by `Notes`.
+- **Lookalikes are not hidden.** A name spelled with, say, a Cyrillic or full-width letter is a different name to the server, so it is not covered.
+- The rule is enforced in the WebDAV client's single path resolver, not in each tool. It keeps this server out of a folder; it does not narrow the credential, which can still reach it.
 
 ### Masked email authoring and sending
 
@@ -432,7 +537,13 @@ src/
 ├── jmap-client.ts         # JMAP client wrapper
 ├── contacts-calendar.ts   # Contacts extensions (JMAP)
 ├── caldav-client.ts       # CalDAV calendar client (the calendar path — JMAP calendars are not available)
-├── webdav-files-client.ts # WebDAV file storage client (save_attachment_to_webdav)
+├── webdav-files-client.ts # WebDAV file storage client (uploads and the read-only file tools)
+├── webdav-paths.ts        # Hidden-path matching (FASTMAIL_WEBDAV_HIDDEN_PATHS)
+├── file-content.ts        # File classification, charset decoding, globs
+├── http-server.ts         # Streamable HTTP transport (FASTMAIL_HTTP_ADDR)
+├── http-auth.ts           # Bearer-token verification for HTTP mode
+├── config.ts              # Startup configuration checks
+├── tools/                 # Tool definitions and handlers, one module per tool group
 ├── url-validation.ts      # Base-URL allowlist / HTTPS validation
 ├── coerce.ts              # Input coercion helpers
 ├── signature.ts           # Identity signature application (textSignature / htmlSignature)
@@ -502,7 +613,8 @@ For more detailed error information, check the console output when running the s
 - API tokens are stored encrypted by Claude Desktop when installed via the MCPB and are never logged by this server.
 - Error messages are scrubbed of credentials before they reach the MCP client: `Bearer`/`Basic` auth headers, Fastmail `fmu…` token shapes, and the exact configured secrets (API token, CalDAV/WebDAV passwords and usernames) are replaced with `[REDACTED]`. Server-provided error descriptions are passed through so failures stay diagnosable and may echo values from the request or response.
 - Tool responses may include your email metadata/content by design (e.g., listing emails) but internal identifiers and credentials are not disclosed beyond what Fastmail returns for the requested data.
-- The server's own log output is limited to static startup messages.
+- In stdio mode, the server's own log output is limited to static startup messages. In HTTP mode it also writes one JSON line per request (method, path, status, duration) and one per refused token (with the reason, never the token or the email).
+- In HTTP mode every `/mcp` request is checked against your OIDC provider, client id and email allowlist; see [HTTP mode](#http-mode-streamable-http).
 
 ### Prompt-injection safety
 
@@ -535,8 +647,10 @@ delete data, or overwrite files. Defenses in this server:
   null fields and internal `$x-*` keywords are omitted; results include
   `mailboxIds`/`mailboxPaths`. Unknown tool parameters are rejected.
 - **Confinement**: local attachment reads/writes stay inside `FASTMAIL_DOWNLOAD_DIR`;
-  WebDAV paths are relative under the configured base URL; credentials never travel to
-  unconfigured hosts or through redirects.
+  WebDAV paths are relative under the configured base URL, and
+  `FASTMAIL_WEBDAV_HIDDEN_PATHS` keeps chosen folders out of reach; credentials never
+  travel to unconfigured hosts or through redirects.
+- **Least exposure**: `FASTMAIL_TOOLS` exposes only the tool groups a deployment needs.
 - **Recommendation**: use a least-privilege Fastmail API token, enable
   `FASTMAIL_REQUIRE_CONFIRM`, and keep your MCP client's approval prompts enabled for
   destructive tools.
