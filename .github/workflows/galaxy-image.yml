@@ -1,9 +1,12 @@
 name: galaxy-image
 
 # Builds the container image from the `galaxy` branch and publishes it as
-# ghcr.io/<owner>/<repo>:sha-<short commit>. The image is smoke-tested before
+# ghcr.io/<owner>/<repo>-galaxy:sha-<short commit>. The image is smoke-tested before
 # it is pushed: HTTP mode must refuse to start without OIDC_ISSUER, and the
 # process must not run as root.
+#
+# The `-galaxy` suffix: ghcr.io/<owner>/fastmail-mcp already exists as a package
+# not linked to this fork, so this repo's token cannot write to it.
 
 on:
   push:
@@ -63,7 +66,7 @@ jobs:
       - name: Name the image
         run: |
           repo="${GITHUB_REPOSITORY,,}"
-          echo "IMAGE=ghcr.io/${repo}:sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${repo}-galaxy:sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
 
       - name: Build
         run: |
