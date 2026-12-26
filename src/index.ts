@@ -19,7 +19,9 @@ import {
   toolGroupsExplicit,
   type ToolGroup,
 } from './tools/index.js';
-import { ConfigError } from './config.js';
+import { ConfigError, parseHttpAddr, readHttpAuthConfig } from './config.js';
+import { FileEmailAllowList, OidcTokenVerifier, authenticateRequest, discoverJwksUri } from './http-auth.js';
+import { createHttpApp, startHttpServer } from './http-server.js';
 import { pathToFileURL } from 'node:url';
 import { realpathSync } from 'node:fs';
 
@@ -299,8 +301,75 @@ export function preflightToolConfig(groups: ReadonlySet<ToolGroup>, strict: bool
   }
 }
 
+function logLine(entry: Record<string, unknown>): void {
+  console.error(JSON.stringify({ time: new Date().toISOString(), ...entry }));
+}
+
+/**
+ * HTTP mode: Streamable HTTP on FASTMAIL_HTTP_ADDR, every /mcp request
+ * verified against OIDC_ISSUER / EXPECTED_CLIENT_ID / ALLOWED_EMAILS_FILE.
+ * Startup fails unless all three are set and usable.
+ */
+async function runHttpServer(rawAddr: string, groups: ReadonlySet<ToolGroup>): Promise<void> {
+  const auth = readHttpAuthConfig();
+  const address = parseHttpAddr(rawAddr);
+  preflightToolConfig(groups, true);
+
+  let allowList: FileEmailAllowList;
+  try {
+    allowList = new FileEmailAllowList(auth.allowedEmailsFile, 60_000, () => logLine({ event: 'allowlist_reload_failed' }));
+  } catch {
+    throw new ConfigError('ALLOWED_EMAILS_FILE could not be read.');
+  }
+  if (allowList.size === 0) {
+    throw new ConfigError('ALLOWED_EMAILS_FILE lists no email addresses.');
+  }
+
+  let jwksUri: URL;
+  try {
+    jwksUri = await discoverJwksUri(auth.issuer);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new ConfigError(`OIDC discovery for OIDC_ISSUER failed: ${redactBearerTokens(reason)}`);
+  }
+  const verifier = new OidcTokenVerifier({
+    issuer: auth.issuer,
+    expectedClientId: auth.expectedClientId,
+    allowList,
+    jwksUri,
+  });
+
+  const app = createHttpApp({
+    factory: () => createServer(),
+    authenticate: (request) => authenticateRequest(request, verifier),
+    log: logLine,
+  });
+  const httpServer = await startHttpServer(app, address, logLine);
+  const bound = httpServer.address();
+  logLine({
+    event: 'listening',
+    port: typeof bound === 'object' && bound ? bound.port : address.port,
+    toolGroups: [...groups],
+    expectedClientId: auth.expectedClientId,
+  });
+
+  const shutdown = () => {
+    logLine({ event: 'shutting_down' });
+    httpServer.close();
+    void app.close();
+    setTimeout(() => process.exit(0), 10_000).unref();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+}
+
 async function runServer() {
   const groups = enabledToolGroups();
+  const httpAddr = process.env.FASTMAIL_HTTP_ADDR?.trim();
+  if (httpAddr) {
+    await runHttpServer(httpAddr, groups);
+    return;
+  }
   preflightToolConfig(groups, toolGroupsExplicit());
   const transport = new StdioServerTransport();
   await server.connect(transport);
