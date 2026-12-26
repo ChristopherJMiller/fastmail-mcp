@@ -334,6 +334,9 @@ export class WebDAVFilesClient {
 
   /** One Depth: 1 listing: the collection itself and its visible children. */
   private async listSegments(segments: string[], signal: AbortSignal): Promise<{ self: FileEntry | null; children: FileEntry[] }> {
+    // Callers pass resolved paths or visible children, so this never fires;
+    // it is the last line should a future caller forget.
+    if (this.hidden.isHidden(segments)) throw new HiddenPathError();
     const responses = await this.propfind(this.collectionUrlFor(segments), '1', signal);
     const wanted = segments.map((s) => s.toLowerCase());
     let self: FileEntry | null = null;
