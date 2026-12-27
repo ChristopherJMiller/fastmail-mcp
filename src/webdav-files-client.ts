@@ -604,7 +604,7 @@ export class WebDAVFilesClient {
   private writeFailure(method: string, status: number, what: string): WebDAVError {
     if (status === 401 || status === 403) return new WebDAVError('http', `WebDAV access denied (HTTP ${status})`, status);
     if (status === 404) return new WebDAVError('not_found', 'Not found');
-    if (status === 409) return new WebDAVError('parent_missing', `Parent folder does not exist: ${what}`);
+    if (status === 409) return new WebDAVError('parent_missing', `Parent folder does not exist (the server refused ${what})`);
     if (status === 412) return new WebDAVError('etag_mismatch', `${what} changed on the server; nothing was written. Look at it again before retrying.`, status);
     if (status === 423) return new WebDAVError('http', `${what} is locked on the server (HTTP 423)`, status);
     if (status === 507) return new WebDAVError('http', 'The storage is full (HTTP 507)', status);

@@ -89,6 +89,14 @@ describe('files-write tools against a WebDAV server', () => {
       assert.equal(dav.get('New/Deeper/x.txt')!.node.body!.toString(), 'x');
     });
 
+    it('maps the server\'s 409 when the parent goes away between the check and the PUT', async () => {
+      dav.onRequest = (method) => {
+        if (method === 'PUT') dav.tree.delete('documents');
+      };
+      await assert.rejects(() => call(client, 'write_file', { path: 'Documents/late.txt', content: 'x' }),
+        invalid(/^Parent folder does not exist \(the server refused Documents\/late\.txt\)\. Pass create_parents/));
+    });
+
     it('refuses an existing file without overwrite, sending no PUT', async () => {
       await assert.rejects(() => call(client, 'write_file', { path: 'Documents/notes.txt', content: 'replaced' }),
         invalid(/already exists: Documents\/notes\.txt.*overwrite: true.*expected_etag/));
