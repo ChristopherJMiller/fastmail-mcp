@@ -8,6 +8,7 @@ import type { AddressInfo } from 'node:net';
 import { WebDAVFilesClient } from './webdav-files-client.js';
 import { parseHiddenPaths } from './webdav-paths.js';
 import { TEXT_MAX_BYTES } from './tools/files.js';
+import { DRAWING_PAGE, buildPdf, textPage } from './pdf-fixture.test.js';
 
 export interface Node {
   type: 'file' | 'directory';
@@ -45,6 +46,10 @@ export function buildTree(): Map<string, { name: string[]; node: Node }> {
   file('Documents/photo.png', PNG_1PX, 'image/png');
   file('Documents/huge.png', Buffer.alloc(5 * 1024 * 1024, 1), 'image/png');
   file('Documents/report.pdf', '%PDF-1.7 not really', 'application/pdf');
+  file('Documents/letter.pdf', buildPdf([textPage('Dear reader,'), textPage('Kind regards')]), 'application/pdf');
+  file('Documents/scan.pdf', buildPdf([DRAWING_PAGE]), 'application/octet-stream');
+  file('Documents/typed', buildPdf([textPage('No extension')]), 'application/pdf');
+  file('Documents/archive.zip', Buffer.from([0x50, 0x4b, 0x03, 0x04]), 'application/zip');
   file('Documents/mystery.dat', 'plain text inside', 'application/octet-stream');
   file('Documents/blob.bin', Buffer.from([0x00, 0x01, 0x02, 0xff]), 'application/octet-stream');
   file('Documents/a & b.txt', 'ampersand', 'text/plain');

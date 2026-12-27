@@ -6,27 +6,29 @@ import { HIDDEN_PATH_MESSAGE, HiddenPathError } from './webdav-paths.js';
 import { handleFileTool, TEXT_MAX_BYTES } from './tools/files.js';
 import { compileGlob, classifyFile, decodeText, looksLikeText } from './file-content.js';
 import type { ToolContext } from './tools/context.js';
+import { FILES_CONFIG_DEFAULTS, type PdfLimits } from './config.js';
 import { server as mcpServer } from './index.js';
 import { FakeDav, PNG_1PX } from './webdav-fixture.test.js';
 
-function contextFor(client: WebDAVFilesClient | null): ToolContext {
+function contextFor(client: WebDAVFilesClient | null, pdf?: Partial<PdfLimits>): ToolContext {
   return {
     serverVersion: 'test',
     getJmapClient: () => { throw new Error('JMAP must not be used by file tools'); },
     getContactsClient: () => { throw new Error('JMAP must not be used by file tools'); },
     getCalDAVClient: () => null,
     getWebDAVClient: () => client,
+    ...(pdf && { getFilesConfig: () => ({ ...FILES_CONFIG_DEFAULTS, pdf: { ...FILES_CONFIG_DEFAULTS.pdf, ...pdf } }) }),
   };
 }
 
-async function callTool(client: WebDAVFilesClient, name: string, args: Record<string, unknown>) {
-  const result = await handleFileTool(name, args, contextFor(client));
+async function callTool(client: WebDAVFilesClient, name: string, args: Record<string, unknown>, pdf?: Partial<PdfLimits>) {
+  const result = await handleFileTool(name, args, contextFor(client, pdf));
   assert.ok(result, `${name} returned null`);
   return result;
 }
 
-async function callJson(client: WebDAVFilesClient, name: string, args: Record<string, unknown>) {
-  const result = await callTool(client, name, args);
+async function callJson(client: WebDAVFilesClient, name: string, args: Record<string, unknown>, pdf?: Partial<PdfLimits>) {
+  const result = await callTool(client, name, args, pdf);
   const first = result.content[0];
   assert.equal(first.type, 'text');
   return JSON.parse((first as { text: string }).text);
@@ -184,10 +186,70 @@ describe('file tools against a WebDAV server', () => {
     });
 
     it('returns metadata only for a known binary type, without downloading it', async () => {
-      const meta = await callJson(client, 'read_file', { path: 'Documents/report.pdf' });
+      const meta = await callJson(client, 'read_file', { path: 'Documents/archive.zip' });
       assert.equal(meta.kind, 'binary');
       assert.equal(meta.note, 'binary file not shown');
-      assert.ok(!dav.log.includes('GET documents/report.pdf'));
+      assert.ok(!dav.log.includes('GET documents/archive.zip'));
+    });
+
+    describe('PDFs', () => {
+      const pdfText = async (path: string, pdf?: Partial<PdfLimits>) => {
+        const result = await callTool(client, 'read_file', { path }, pdf);
+        assert.equal(result.content.length, 2, 'metadata and text');
+        return { meta: JSON.parse((result.content[0] as any).text), text: (result.content[1] as any).text as string };
+      };
+
+      it('returns the text, marked by page, with the page count', async () => {
+        const { meta, text } = await pdfText('Documents/letter.pdf');
+        assert.deepEqual(
+          { kind: meta.kind, shown: meta.shown, pages: meta.pages, pagesRead: meta.pagesRead, truncated: meta.truncated, path: meta.path },
+          { kind: 'pdf', shown: true, pages: 2, pagesRead: 2, truncated: false, path: 'Documents/letter.pdf' },
+        );
+        assert.equal(text, '--- page 1 of 2 ---\nDear reader,\n\n--- page 2 of 2 ---\nKind regards');
+        assert.equal(meta.chars, text.length);
+      });
+
+      it('knows a PDF by its media type alone', async () => {
+        const { meta, text } = await pdfText('Documents/typed');
+        assert.equal(meta.kind, 'pdf');
+        assert.match(text, /No extension/);
+      });
+
+      it('falls back to the metadata answer plus a reason: no text layer, by extension', async () => {
+        const meta = await callJson(client, 'read_file', { path: 'Documents/scan.pdf' });
+        assert.equal(meta.kind, 'binary');
+        assert.equal(meta.note, 'binary file not shown');
+        assert.equal(meta.reason, 'PDF text not extracted: no text layer in its 1 page(s) (a scan or images only?)');
+      });
+
+      it('falls back to the metadata answer plus a reason: not really a PDF', async () => {
+        const meta = await callJson(client, 'read_file', { path: 'Documents/report.pdf' });
+        assert.equal(meta.kind, 'binary');
+        assert.equal(meta.shown, false);
+        assert.match(meta.reason, /^PDF text not extracted: (not a valid PDF|the PDF could not be read)/);
+      });
+
+      it('does not download a PDF over FASTMAIL_PDF_MAX_BYTES', async () => {
+        const meta = await callJson(client, 'read_file', { path: 'Documents/letter.pdf' }, { maxBytes: 100 });
+        assert.equal(meta.reason, 'PDF text not extracted: larger than 100 bytes (FASTMAIL_PDF_MAX_BYTES)');
+        assert.ok(!dav.log.includes('GET documents/letter.pdf'));
+      });
+
+      it('applies the page and character caps, and says so', async () => {
+        const pages = await pdfText('Documents/letter.pdf', { maxPages: 1 });
+        assert.equal(pages.meta.truncated, true);
+        assert.equal(pages.meta.pagesRead, 1);
+        assert.equal(pages.meta.note, 'Only the first 1 of 2 pages were read (FASTMAIL_PDF_MAX_PAGES).');
+        const chars = await pdfText('Documents/letter.pdf', { maxChars: 26 });
+        assert.equal(chars.meta.truncated, true);
+        assert.match(chars.meta.note, /^Text cut at 26 characters/);
+        assert.ok(chars.text.startsWith('--- page 1 of 2 ---\nDear r\n\n['));
+      });
+
+      it('answers with a reason when extraction times out', async () => {
+        const meta = await callJson(client, 'read_file', { path: 'Documents/letter.pdf' }, { timeoutMs: 1 });
+        assert.match(meta.reason, /took longer than 0.001 s/);
+      });
     });
 
     it('sniffs octet-stream: text is shown, binary is not', async () => {

@@ -1,7 +1,9 @@
 import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
-import { classifyFile, decodeText, imageMimeType, looksLikeText } from '../file-content.js';
+import { type PdfLimits, filesConfigOrDefaults } from '../config.js';
+import { classifyFile, decodeText, imageMimeType, isPdf, looksLikeText } from '../file-content.js';
+import { extractPdfText } from '../pdf-text.js';
 import { type FileEntry, WebDAVError, type WebDAVFilesClient } from '../webdav-files-client.js';
-import { type ToolContext, type ToolResult, jsonResult } from './context.js';
+import { type ToolContext, type ToolResult, filesConfigFor, jsonResult } from './context.js';
 
 /** Text is shown up to this many bytes; longer files are cut and flagged. */
 export const TEXT_MAX_BYTES = 1024 * 1024;
@@ -11,6 +13,7 @@ export const IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 export const PATH_NOTE = 'Paths are relative to the configured WebDAV base (for Fastmail, the root of Files); "" or "/" is the base itself.';
 
 export function getFileToolDefinitions(): any[] {
+  const pdf = filesConfigOrDefaults().pdf;
   return [
     {
       name: 'list_files',
@@ -35,7 +38,7 @@ export function getFileToolDefinitions(): any[] {
     },
     {
       name: 'read_file',
-      description: `Read a file from WebDAV file storage. Text files are returned as text (up to 1 MiB; longer files are cut and flagged "truncated"), decoded using the declared or detected charset. PNG, JPEG, GIF and WebP images up to 4 MiB are returned as images. Other binary files (PDF, archives, media, ...) return metadata only. Read-only. ${PATH_NOTE}`,
+      description: `Read a file from WebDAV file storage. Text files are returned as text (up to 1 MiB; longer files are cut and flagged "truncated"), decoded using the declared or detected charset. PNG, JPEG, GIF and WebP images up to 4 MiB are returned as images. PDFs up to ${pdf.maxBytes} bytes are returned as their text, marked by page (at most ${pdf.maxPages} pages and ${pdf.maxChars} characters; "truncated" says whether there was more); a PDF that is scanned, password-protected or unreadable returns metadata and a reason. Other binary files (archives, media, ...) return metadata only. Read-only. ${PATH_NOTE}`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -116,9 +119,41 @@ function metadata(entry: FileEntry, extra: Record<string, unknown> = {}): Record
   return { ...entry, ...extra };
 }
 
-async function readFileTool(client: WebDAVFilesClient, path: string): Promise<ToolResult> {
+/**
+ * A PDF as its text, or, when that cannot be had, the metadata answer every
+ * other binary file gets plus a one-line reason. Too big to download is a
+ * reason too; the file is then not fetched.
+ */
+async function readPdfTool(client: WebDAVFilesClient, path: string, entry: FileEntry, limits: PdfLimits): Promise<ToolResult> {
+  const fallback = (reason: string) =>
+    jsonResult(metadata(entry, { kind: 'binary', shown: false, note: 'binary file not shown', reason: `PDF text not extracted: ${reason}` }));
+  const tooBig = `larger than ${limits.maxBytes} bytes (FASTMAIL_PDF_MAX_BYTES)`;
+  if (entry.size !== null && entry.size > limits.maxBytes) return fallback(tooBig);
+  const { bytes, truncated } = await client.readFile(path, limits.maxBytes);
+  if (truncated) return fallback(tooBig);
+  const result = await extractPdfText(bytes, limits);
+  if (!result.ok) return fallback(result.reason);
+  const meta = metadata(entry, {
+    kind: 'pdf',
+    shown: true,
+    pages: result.totalPages,
+    pagesRead: result.pagesRead,
+    chars: result.text.length,
+    truncated: result.truncated,
+    ...(result.note && { note: result.note }),
+  });
+  return {
+    content: [
+      { type: 'text', text: JSON.stringify(meta, null, 2) },
+      { type: 'text', text: result.text },
+    ],
+  };
+}
+
+async function readFileTool(client: WebDAVFilesClient, path: string, pdfLimits: PdfLimits): Promise<ToolResult> {
   const entry = await client.stat(path);
   if (entry.type === 'directory') throw new WebDAVError('is_directory', 'Is a directory');
+  if (isPdf(entry.contentType, entry.name)) return readPdfTool(client, path, entry, pdfLimits);
   const kind = classifyFile(entry.contentType, entry.name);
 
   if (kind === 'binary') {
@@ -191,7 +226,7 @@ export async function handleFileTool(name: string, args: any, ctx: ToolContext):
       if (path === '') throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'path must name a file');
       const client = requireClient(ctx);
       try {
-        return await readFileTool(client, path);
+        return await readFileTool(client, path, filesConfigFor(ctx).pdf);
       } catch (error) {
         mapError(error, path);
       }

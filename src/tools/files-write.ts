@@ -1,5 +1,5 @@
 import { ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/server';
-import { FILES_CONFIG_DEFAULTS, readFilesConfig } from '../config.js';
+import { filesConfigOrDefaults } from '../config.js';
 import { coerceStrictBool } from '../coerce.js';
 import { requireConfirmation } from '../confirm.js';
 import { guessContentType } from '../file-content.js';
@@ -12,17 +12,8 @@ import { PATH_NOTE, mapError, requireClient, toolPath } from './files.js';
 // rule about paths (validation, hidden paths, traversal) lives in the WebDAV
 // client; this module checks arguments and shapes answers.
 
-function uploadCapForDescription(): number {
-  try {
-    return readFilesConfig().maxUploadBytes;
-  } catch {
-    // A bad setting is reported at startup and on use; tools/list still works.
-    return FILES_CONFIG_DEFAULTS.maxUploadBytes;
-  }
-}
-
 export function getFilesWriteToolDefinitions(): any[] {
-  const cap = uploadCapForDescription();
+  const cap = filesConfigOrDefaults().maxUploadBytes;
   return [
     {
       name: 'write_file',

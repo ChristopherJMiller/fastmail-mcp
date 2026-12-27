@@ -163,6 +163,19 @@ export function readFilesConfig(env: NodeJS.ProcessEnv = process.env): FilesConf
   };
 }
 
+/**
+ * readFilesConfig, or the defaults when a setting is unusable: for tool
+ * descriptions, so tools/list keeps working (a bad value is reported at
+ * startup and when a tool is used).
+ */
+export function filesConfigOrDefaults(env: NodeJS.ProcessEnv = process.env): FilesConfig {
+  try {
+    return readFilesConfig(env);
+  } catch {
+    return FILES_CONFIG_DEFAULTS;
+  }
+}
+
 /** The HTTP request body cap without the write tools: tool calls are small. */
 export const BASE_REQUEST_BODY_BYTES = MIB;
 /** Room for the JSON-RPC envelope and the other arguments around an upload. */

@@ -83,6 +83,12 @@ export function imageMimeType(contentType: string | null | undefined, name: stri
   return IMAGE_TYPES[extensionOf(name)] ?? null;
 }
 
+/** Whether read_file should extract a PDF's text: by media type or by the .pdf extension. */
+export function isPdf(contentType: string | null | undefined, name: string): boolean {
+  const type = baseMediaType(contentType);
+  return type === 'application/pdf' || type === 'application/x-pdf' || extensionOf(name) === 'pdf';
+}
+
 const TEXT_TYPES: Record<string, string> = {
   md: 'text/markdown', markdown: 'text/markdown', html: 'text/html', htm: 'text/html', css: 'text/css',
   csv: 'text/csv', tsv: 'text/tab-separated-values', ics: 'text/calendar', vcf: 'text/vcard',
