@@ -33,9 +33,10 @@ An **unofficial** Model Context Protocol (MCP) server that provides access to th
 - List, get, create, update, and delete calendar events (via CalDAV)
 - All-day and timed events, participants, recurrence-aware updates
 
-### File Operations (WebDAV, read-only)
+### File Operations (WebDAV)
 - List folders, stat and read files, and find files by name in Fastmail Files or any WebDAV server
-- Text up to 1 MiB with charset handling, images as image content, metadata for other binaries
+- Text up to 1 MiB with charset handling, images as image content, PDFs as their text, metadata for other binaries
+- Optional writes (the opt-in `files-write` group): write and replace files (guarded by etags), create folders, move and rename, and delete into a trash folder, never permanently
 - Hide chosen folders from every WebDAV operation (`FASTMAIL_WEBDAV_HIDDEN_PATHS`)
 
 ### Deployment Options
@@ -126,13 +127,17 @@ Tools are grouped by area. `FASTMAIL_TOOLS` takes a comma-separated list of grou
 | `calendar` | calendar tools | CalDAV credentials |
 | `system` | `check_function_availability`, `test_bulk_operations` | API token |
 | `files` | `list_files`, `stat_file`, `read_file`, `find_files` | WebDAV credentials |
+| `files-write` | `write_file`, `create_folder`, `move_file`, `delete_file` (opt-in; needs `files`) | WebDAV credentials |
 
 ```bash
 # Only the read-only file tools; no JMAP API token needed:
 export FASTMAIL_TOOLS="files"
+# Read and write files:
+export FASTMAIL_TOOLS="files,files-write"
 ```
 
-- Unset (or blank) means every group, which is the behaviour from before the setting existed. The API token is then required on every call, as before.
+- Unset (or blank) means every group except `files-write`, which is the behaviour from before the setting existed. The API token is then required on every call, as before.
+- `files-write` is never on unless named, and naming it without `files` stops startup: the write tools rely on `stat_file` and `list_files` for the etags that guard an overwrite.
 - An unknown group name stops startup.
 - With `FASTMAIL_TOOLS` set, `FASTMAIL_API_TOKEN` is required only if an enabled group needs it, and missing credentials for an enabled group are a startup error instead of a failure on first use.
 
@@ -165,7 +170,7 @@ A request is served only if its `Authorization: Bearer` token:
 
 Anything else gets `401` with `WWW-Authenticate: Bearer`. The response does not say why; the reason is logged. Startup also fails if the allowlist cannot be read or is empty, if discovery fails, or if an enabled tool group lacks its credentials.
 
-The server does not run an OAuth authorization server or publish protected-resource metadata; put it behind a gateway that does, or point clients at your provider directly. Request bodies over 1 MiB get `413`.
+The server does not run an OAuth authorization server or publish protected-resource metadata; put it behind a gateway that does, or point clients at your provider directly. Request bodies over 1 MiB get `413`; with `files-write` enabled the cap grows to fit a base64 upload of `FASTMAIL_MAX_UPLOAD_BYTES` plus 64 KiB (about 10.7 MiB at the default). Text sent as `content` is counted after JSON escaping, so send large or binary files as `content_base64`.
 
 ### Container image
 
@@ -214,7 +219,7 @@ You can install this server as an MCP Bundle (MCPB) for Claude Desktop using the
 
 3. Use any of the tools (e.g. `get_recent_emails`).
 
-## Available Tools (55 Default; 56 with `FASTMAIL_ENABLE_TEST_TOOLS`)
+## Available Tools (55 Default; 56 with `FASTMAIL_ENABLE_TEST_TOOLS`; 4 more with `files-write`)
 
 **Response shape for list/search tools:** the query tools (`list_emails`, `list_emails_metadata`, `search_emails`, `search_emails_metadata`, `get_recent_emails`, `advanced_search`, `advanced_search_metadata`, `list_contacts`, `search_contacts`) return a `{"total", "items"}` JSON envelope — `total` is the server-reported match count, `items` the returned page. When the server reports no total, a bare array is returned. Email results include `mailboxIds` and resolved `mailboxPaths` (e.g. `["Gillhome.org/Catch-All"]`), strip invisible Fastmail padding characters from `preview` and collapse/trim whitespace, drop null/undefined fields, and omit internal `$x-*` keywords. When an unscoped search returns no results but matching messages exist in Trash/Spam, the envelope includes a `notes` array explaining how many were hidden and how to include them (`includeTrashSpam: true`).
 
@@ -361,10 +366,53 @@ These tools read the storage configured with `FASTMAIL_WEBDAV_*` (see [WebDAV fi
   - Parameters: `path` (optional, default the base)
 - **stat_file**: Metadata for one file or folder.
   - Parameters: `path` (required)
-- **read_file**: Read a file. Text is returned up to 1 MiB (longer files are cut and flagged `truncated`), decoded by byte-order mark, declared charset, UTF-8, then windows-1252. PNG, JPEG, GIF and WebP images up to 4 MiB are returned as MCP image content. Other binary files (PDF, archives, media, ...) return metadata and `binary file not shown`, and are not downloaded. Files of unknown type are sniffed.
+- **read_file**: Read a file. Text is returned up to 1 MiB (longer files are cut and flagged `truncated`), decoded by byte-order mark, declared charset, UTF-8, then windows-1252. PNG, JPEG, GIF and WebP images up to 4 MiB are returned as MCP image content. PDFs are returned as their text (see [PDF text](#pdf-text)). Other binary files (archives, media, ...) return metadata and `binary file not shown`, and are not downloaded. Files of unknown type are sniffed.
   - Parameters: `path` (required)
 - **find_files**: Find entries by name below a folder. The glob is matched case-insensitively against each entry's name, or against its path relative to the starting folder when the glob contains `/`. Supports `*`, `**`, `?`, `[abc]`, `[!abc]` and `{a,b}`. The walk (`PROPFIND Depth: 1`, breadth-first) is bounded by depth 8, 5,000 entries, 1,000 matches and 20 seconds; `truncated` and `truncatedBy` report any bound that cut it short.
   - Parameters: `glob` (required), `path` (optional, default the base)
+
+#### PDF text
+
+`read_file` recognises a PDF by its media type (`application/pdf`) or its `.pdf` extension, and returns its text, each page headed `--- page N of M ---`. The metadata says `kind: "pdf"`, the page count (`pages`), how many were read (`pagesRead`) and whether the text is `truncated`, with a `note` (repeated at the end of the text) saying where and why.
+
+- Extraction uses [unpdf](https://github.com/unjs/unpdf) (pdf.js, pure JavaScript), in a worker thread with a memory limit, terminated at the time limit, so a large or hostile PDF cannot block or exhaust the server. One PDF is extracted at a time.
+- It never touches the network: `fetch` is removed from the worker before pdf.js loads, and pdf.js is given no font, CMap or decoder URLs. Text in fonts that need external CMaps (some CJK documents) may therefore come out incomplete.
+- A password-protected PDF, one with no text layer (a scan), a damaged one, a timeout or the memory limit return the usual metadata answer (`binary file not shown`) plus a one-line `reason`. There is no OCR.
+- The worker's JavaScript heap is limited to 160 MB, and the PDF is held in memory while it is read. Under a container memory limit, leave room for both on top of the server itself, or lower `FASTMAIL_PDF_MAX_BYTES`.
+
+| Setting | Default | |
+|---|---|---|
+| `FASTMAIL_PDF_MAX_BYTES` | 26214400 (25 MiB) | larger PDFs are not downloaded |
+| `FASTMAIL_PDF_MAX_PAGES` | 200 | later pages are not read |
+| `FASTMAIL_PDF_MAX_CHARS` | 200000 | the text is cut here |
+| `FASTMAIL_PDF_TIMEOUT_MS` | 20000 | then the worker is terminated |
+
+### File Write Tools (WebDAV, `files-write`)
+
+Off unless `FASTMAIL_TOOLS` lists `files-write` (together with `files`; see [Tool groups](#tool-groups-fastmail_tools)). They use the same `FASTMAIL_WEBDAV_*` storage, paths and [hidden paths](#hidden-paths) as the read tools. Every precondition is checked with a `PROPFIND` first; the matching WebDAV headers (`If-None-Match: *`, `If-Match`, `Overwrite: F`) are sent as well, but are never relied on alone, because servers do not all honour them (Fastmail Files ignores `If-None-Match` on `PUT`). Nothing is ever replaced or removed without the checks below, and **no request ever sends `DELETE`**.
+
+- **write_file**: Write a file from text (`content`, stored as UTF-8) or bytes (`content_base64`); exactly one, at most `FASTMAIL_MAX_UPLOAD_BYTES` (default 8 MiB, decoded size). The parent folder must exist unless `create_parents` is true. An existing file is refused unless `overwrite` is true **and** `expected_etag` equals its current etag, as `stat_file` or `list_files` reported it (compared weakly); the file is checked again immediately before the `PUT`. Returns the path, the action (`created` or `overwritten`), the size, and the new etag and modification time.
+  - Parameters: `path` (required), `content` or `content_base64`, `content_type` (default: from the extension), `create_parents`, `overwrite`, `expected_etag`
+- **create_folder**: Create a folder (`MKCOL`). Refused if anything exists at the path; the parent must exist unless `create_parents` is true.
+  - Parameters: `path` (required), `create_parents`
+- **move_file**: Move or rename a file or folder (a folder with everything in it). Refused if the destination exists (checked first, then `Overwrite: F`), if it is the source or below it, or if it differs from the source only in case (names compare case-insensitively; go through a temporary name). The destination's parent must exist unless `create_parents` is true.
+  - Parameters: `path` (required), `destination` (required), `create_parents`
+- **delete_file**: Move a file or folder to the trash folder, `FASTMAIL_WEBDAV_TRASH_DIR` (default `Trash/fastmail-mcp`), under `<UTC timestamp>/<its path>`, for example `Trash/fastmail-mcp/2026-03-01T09-30-00.000Z/Documents/old.txt`. The result's `trashedTo` says where it went and `restore` how to move it back with `move_file`. With `expected_etag` (files only) it is refused if the file has changed, checked again just before the move. The trash folder itself, a folder containing it, and anything already in it cannot be deleted: nothing is deleted permanently through this server, and nothing prunes the trash; empty it in the storage's own interface.
+  - Parameters: `path` (required), `expected_etag`
+
+| Tool | `readOnlyHint` | `destructiveHint` | `idempotentHint` |
+|---|---|---|---|
+| `write_file` | false | true (it can replace a file) | true |
+| `create_folder` | false | false | true |
+| `move_file` | false | false | true |
+| `delete_file` | false | true | true |
+
+Each is idempotent because it refuses rather than repeats: a second identical call finds the file it created, the etag it changed, or the source it moved away. `write_file` with `overwrite: true` and `delete_file` also take `confirm` under `FASTMAIL_REQUIRE_CONFIRM`.
+
+| Setting | Default | |
+|---|---|---|
+| `FASTMAIL_MAX_UPLOAD_BYTES` | 8388608 (8 MiB) | largest file `write_file` accepts; also sizes the HTTP body cap |
+| `FASTMAIL_WEBDAV_TRASH_DIR` | `Trash/fastmail-mcp` | relative to the base; must not be the base or inside a hidden path |
 
 ### Identity & Testing Tools
 
@@ -428,7 +476,7 @@ export FASTMAIL_WEBDAV_PASSWORD="app-password-with-files-scope"
 
 The URL must be HTTPS. Note: Fastmail Files ignores the WebDAV `If-None-Match` precondition, so the tool performs an explicit existence check before non-overwrite uploads.
 
-The same settings serve the read-only [file tools](#file-tools-webdav-read-only).
+The same settings serve the read-only [file tools](#file-tools-webdav-read-only) and the opt-in [write tools](#file-write-tools-webdav-files-write).
 
 #### Hidden paths
 
@@ -441,6 +489,7 @@ export FASTMAIL_WEBDAV_HIDDEN_PATHS="Notes,Archive/Private"
 - **Listings** omit hidden entries, and `find_files` never walks into them.
 - **Direct access** to a hidden path, or anything below it, fails with `This path is not available through this connector.` before any request is sent, whatever the tool (`save_attachment_to_webdav` included) and whether or not the path exists. No tool shows content, size or existence below it.
 - **Matching** is on normalised segments: percent-decoded (repeatedly), Unicode NFC, case-folded, and trimmed of surrounding whitespace and trailing dots, because a server may treat such variants as one name (Fastmail Files is case-insensitive). So `notes`, `NOTES/`, `./Notes` and `%4Eotes` are all hidden by `Notes`.
+- **Writes** follow the same rule for every path they take: a write tool's path, a move's destination, the parents it would create, and the trash destination. A move (and so a delete) is also refused when a hidden path lies *below* its source or its destination, since it would carry hidden content out, or move content into a hidden path: with `Archive/Private` hidden, `Archive` can be neither moved nor deleted, nor be a move's destination.
 - **Lookalikes are not hidden.** A name spelled with, say, a Cyrillic or full-width letter is a different name to the server, so it is not covered.
 - The rule is enforced in the WebDAV client's single path resolver, not in each tool. It keeps this server out of a folder; it does not narrow the credential, which can still reach it.
 
@@ -537,9 +586,11 @@ src/
 ├── jmap-client.ts         # JMAP client wrapper
 ├── contacts-calendar.ts   # Contacts extensions (JMAP)
 ├── caldav-client.ts       # CalDAV calendar client (the calendar path — JMAP calendars are not available)
-├── webdav-files-client.ts # WebDAV file storage client (uploads and the read-only file tools)
+├── webdav-files-client.ts # WebDAV file storage client (uploads, the file tools and the write tools)
 ├── webdav-paths.ts        # Hidden-path matching (FASTMAIL_WEBDAV_HIDDEN_PATHS)
 ├── file-content.ts        # File classification, charset decoding, globs
+├── pdf-text.ts            # PDF text for read_file: limits, timeout, formatting
+├── pdf-worker.ts          # The worker thread that runs pdf.js (unpdf)
 ├── http-server.ts         # Streamable HTTP transport (FASTMAIL_HTTP_ADDR)
 ├── http-auth.ts           # Bearer-token verification for HTTP mode
 ├── config.ts              # Startup configuration checks
@@ -633,7 +684,8 @@ delete data, or overwrite files. Defenses in this server:
     saves do not require it)
   - `delete_email`, `bulk_delete`, `delete_contact`, `delete_calendar_event`
   - `test_bulk_operations` when `dryRun: false`
-  - `save_attachment_to_webdav` when `overwrite: true`
+  - `save_attachment_to_webdav` and `write_file` when `overwrite: true`
+  - `delete_file` (which moves to the trash folder)
   - `download_attachment` when `savePath` names an existing entry in the download directory
   - Deleting a recurring calendar event still also requires `confirmRecurring: true`.
 - **Metadata-only reads**: `list_emails_metadata`, `get_email_metadata`,
@@ -649,7 +701,9 @@ delete data, or overwrite files. Defenses in this server:
 - **Confinement**: local attachment reads/writes stay inside `FASTMAIL_DOWNLOAD_DIR`;
   WebDAV paths are relative under the configured base URL, and
   `FASTMAIL_WEBDAV_HIDDEN_PATHS` keeps chosen folders out of reach; credentials never
-  travel to unconfigured hosts or through redirects.
+  travel to unconfigured hosts or through redirects. The file write tools are opt-in,
+  replace a file only against a matching etag, and delete only by moving into a trash
+  folder. PDFs are parsed in a worker with no network and no credentials in its environment.
 - **Least exposure**: `FASTMAIL_TOOLS` exposes only the tool groups a deployment needs.
 - **Recommendation**: use a least-privilege Fastmail API token, enable
   `FASTMAIL_REQUIRE_CONFIRM`, and keep your MCP client's approval prompts enabled for
