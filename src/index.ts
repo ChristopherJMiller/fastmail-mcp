@@ -349,8 +349,8 @@ async function runHttpServer(rawAddr: string, groups: ReadonlySet<ToolGroup>): P
     authenticate: (request) => authenticateRequest(request, verifier),
     log: logLine,
     // Big enough for a base64 upload at FASTMAIL_MAX_UPLOAD_BYTES when the
-    // write tools are on; the 1 MiB base cap otherwise.
-    maxRequestBodyBytes: requestBodyLimit(readFilesConfig().maxUploadBytes, groups.has('files-write')),
+    // write tools are on (the setting is read only then); the 1 MiB base cap otherwise.
+    maxRequestBodyBytes: groups.has('files-write') ? requestBodyLimit(readFilesConfig().maxUploadBytes, true) : requestBodyLimit(0, false),
   });
   const httpServer = await startHttpServer(app, address, logLine);
   const bound = httpServer.address();

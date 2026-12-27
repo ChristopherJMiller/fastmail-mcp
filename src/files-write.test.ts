@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { ProtocolErrorCode } from '@modelcontextprotocol/server';
 import { ConfigError, FILES_CONFIG_DEFAULTS, type FilesConfig, readFilesConfig, requestBodyLimit } from './config.js';
-import { WebDAVFilesClient, trashStamp } from './webdav-files-client.js';
+import { FILE_FUNCTIONS, FILE_WRITE_FUNCTIONS, WebDAVFilesClient, filesAvailabilitySection, trashStamp } from './webdav-files-client.js';
 import { HIDDEN_PATH_MESSAGE, HiddenPathError, parseHiddenPaths } from './webdav-paths.js';
 import { handleFilesWriteTool } from './tools/files-write.js';
 import { enabledToolGroups } from './tools/index.js';
@@ -566,6 +566,12 @@ describe('the files-write group', () => {
   const list = async () => ((await (mcpServer as any)._requestHandlers.get('tools/list')({ method: 'tools/list' }, {})).tools as any[]);
   const callTool = (name: string, args: Record<string, unknown>) =>
     (mcpServer as any)._requestHandlers.get('tools/call')({ method: 'tools/call', params: { name, arguments: args } }, context);
+
+  it('is reported by check_function_availability only when enabled', () => {
+    assert.deepEqual(filesAvailabilitySection(true).functions, [...FILE_FUNCTIONS]);
+    assert.deepEqual(filesAvailabilitySection(true, undefined, true).functions, [...FILE_FUNCTIONS, ...FILE_WRITE_FUNCTIONS]);
+    assert.deepEqual([...FILE_WRITE_FUNCTIONS], ['write_file', 'create_folder', 'move_file', 'delete_file']);
+  });
 
   it('is off unless named, and needs files', () => {
     assert.equal(enabledToolGroups({}).has('files-write'), false);
