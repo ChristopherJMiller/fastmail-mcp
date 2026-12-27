@@ -130,6 +130,18 @@ export class HiddenPaths {
     if (this.entries.length === 0) return false;
     return pathReadings(path).some((reading) => this.entries.some((entry) => startsWith(reading, entry)));
   }
+
+  /**
+   * True when the path is hidden, or a hidden path lies below it, so that
+   * moving the path (or moving a folder to it) would carry content out of a
+   * hidden path or into one. Same readings and folding as isHidden; a reading
+   * that resolves to the base contains every hidden path.
+   */
+  overlapsHidden(path: string | readonly string[]): boolean {
+    if (this.entries.length === 0) return false;
+    return pathReadings(path).some((reading) => this.entries.some((entry) =>
+      reading.length === 0 || startsWith(reading, entry) || startsWith(entry, reading)));
+  }
 }
 
 /**

@@ -9,6 +9,7 @@ import { getContactToolDefinitions, handleContactTool } from './contacts.js';
 import { getCalendarToolDefinitions, handleCalendarTool } from './calendar.js';
 import { getSystemToolDefinitions, handleSystemTool } from './system.js';
 import { getFileToolDefinitions, handleFileTool } from './files.js';
+import { getFilesWriteToolDefinitions, handleFilesWriteTool } from './files-write.js';
 
 type ToolHandler = (name: string, args: any, ctx: ToolContext) => Promise<ToolResult | null>;
 
@@ -17,6 +18,8 @@ interface ToolGroupSpec {
   handler: ToolHandler;
   /** Whether any tool in the group talks JMAP (and so needs FASTMAIL_API_TOKEN). */
   needsJmap: boolean;
+  /** Opt-in groups are off unless FASTMAIL_TOOLS names them. */
+  optIn?: boolean;
 }
 
 /**
@@ -33,12 +36,17 @@ const GROUPS = {
   system: { definitions: getSystemToolDefinitions, handler: handleSystemTool, needsJmap: true },
   // Read-only WebDAV file tools.
   files: { definitions: getFileToolDefinitions, handler: handleFileTool, needsJmap: false },
+  // WebDAV writes (write, mkdir, move, delete-to-trash). Opt-in, and needs files.
+  'files-write': { definitions: getFilesWriteToolDefinitions, handler: handleFilesWriteTool, needsJmap: false, optIn: true },
 } satisfies Record<string, ToolGroupSpec>;
 
 export type ToolGroup = keyof typeof GROUPS;
-export const TOOL_GROUPS = Object.keys(GROUPS) as ToolGroup[];
+/** Every group, in tools/list order. */
+export const ALL_TOOL_GROUPS = Object.keys(GROUPS) as ToolGroup[];
+/** The groups enabled when FASTMAIL_TOOLS is unset: all but the opt-in ones. */
+export const TOOL_GROUPS = ALL_TOOL_GROUPS.filter((group) => !(GROUPS[group] as ToolGroupSpec).optIn);
 
-const ALL_GROUPS: ReadonlySet<ToolGroup> = new Set(TOOL_GROUPS);
+const DEFAULT_GROUPS: ReadonlySet<ToolGroup> = new Set(TOOL_GROUPS);
 
 function isToolGroup(name: string): name is ToolGroup {
   return Object.prototype.hasOwnProperty.call(GROUPS, name);
@@ -46,22 +54,28 @@ function isToolGroup(name: string): name is ToolGroup {
 
 /**
  * The tool groups FASTMAIL_TOOLS enables: a comma-separated list of group
- * names. Unset (or blank) enables every group, which is the behaviour from
- * before the setting existed. An unknown name throws ConfigError, so a typo
- * stops startup instead of silently exposing less (or more) than intended.
+ * names. Unset (or blank) enables every group except the opt-in ones
+ * (files-write), which is the behaviour from before the setting existed. An
+ * unknown name throws ConfigError, so a typo stops startup instead of
+ * silently exposing less (or more) than intended. files-write without files
+ * is a ConfigError too: the write tools rely on stat_file and list_files for
+ * the etags that guard an overwrite.
  */
 export function enabledToolGroups(env: NodeJS.ProcessEnv = process.env): ReadonlySet<ToolGroup> {
-  if (!toolGroupsExplicit(env)) return ALL_GROUPS;
+  if (!toolGroupsExplicit(env)) return DEFAULT_GROUPS;
   const names = (env.FASTMAIL_TOOLS as string).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
   if (names.length === 0) {
-    throw new ConfigError(`FASTMAIL_TOOLS names no tool groups. Known groups: ${TOOL_GROUPS.join(', ')}.`);
+    throw new ConfigError(`FASTMAIL_TOOLS names no tool groups. Known groups: ${ALL_TOOL_GROUPS.join(', ')}.`);
   }
   const groups = new Set<ToolGroup>();
   for (const name of names) {
     if (!isToolGroup(name)) {
-      throw new ConfigError(`FASTMAIL_TOOLS: unknown tool group "${name}". Known groups: ${TOOL_GROUPS.join(', ')}.`);
+      throw new ConfigError(`FASTMAIL_TOOLS: unknown tool group "${name}". Known groups: ${ALL_TOOL_GROUPS.join(', ')}.`);
     }
     groups.add(name);
+  }
+  if (groups.has('files-write') && !groups.has('files')) {
+    throw new ConfigError('FASTMAIL_TOOLS: files-write needs files as well (the write tools rely on stat_file and list_files for etags). Use "files,files-write".');
   }
   return groups;
 }
@@ -87,7 +101,7 @@ let toolGroupIndex: Map<string, ToolGroup> | null = null;
 export function toolGroupOf(name: string): ToolGroup | undefined {
   if (!toolGroupIndex) {
     const index = new Map<string, ToolGroup>();
-    for (const group of TOOL_GROUPS) {
+    for (const group of ALL_TOOL_GROUPS) {
       for (const tool of GROUPS[group].definitions()) {
         if (index.has(tool.name)) {
           throw new Error(`Tool ${tool.name} is defined by two groups`);
@@ -102,7 +116,7 @@ export function toolGroupOf(name: string): ToolGroup | undefined {
 
 export function buildToolDefinitions(groups: ReadonlySet<ToolGroup> = enabledToolGroups()): any[] {
   const confirmRequired = confirmationRequired();
-  const tools = TOOL_GROUPS.filter((group) => groups.has(group)).flatMap((group) => GROUPS[group].definitions());
+  const tools = ALL_TOOL_GROUPS.filter((group) => groups.has(group)).flatMap((group) => GROUPS[group].definitions());
   const visibleTools = testToolsEnabled()
     ? tools
     : tools.filter((tool) => tool.name !== 'test_bulk_operations');
@@ -122,7 +136,7 @@ export async function dispatchToolCall(
 ): Promise<ToolResult> {
   const group = toolGroupOf(name);
   if (group && groups.has(group)) {
-    const result = await GROUPS[group].handler(name, args, ctx);
+    const result = await GROUPS[group].handler(name, args, { ...ctx, toolGroups: groups });
     if (result !== null) return result;
   }
   throw new ProtocolError(ProtocolErrorCode.MethodNotFound, `Unknown tool: ${name}`);

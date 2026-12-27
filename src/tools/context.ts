@@ -1,4 +1,5 @@
 import { lstatSync } from 'node:fs';
+import { type FilesConfig, readFilesConfig } from '../config.js';
 import { JmapClient, type QueryResult } from '../jmap-client.js';
 import type { ContactsCalendarClient } from '../contacts-calendar.js';
 import type { CalDAVCalendarClient } from '../caldav-client.js';
@@ -19,6 +20,14 @@ export interface ToolContext {
   getContactsClient(): ContactsCalendarClient;
   getCalDAVClient(): CalDAVCalendarClient | null;
   getWebDAVClient(): WebDAVFilesClient | null;
+  /** The file tools' limits and trash folder; read from the environment when absent. */
+  getFilesConfig?(): FilesConfig;
+  /** The enabled tool groups, set by dispatchToolCall. */
+  toolGroups?: ReadonlySet<string>;
+}
+
+export function filesConfigFor(ctx: ToolContext): FilesConfig {
+  return ctx.getFilesConfig?.() ?? readFilesConfig();
 }
 
 export function textResult(text: string): ToolResult {

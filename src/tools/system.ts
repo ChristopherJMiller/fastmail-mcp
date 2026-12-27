@@ -99,10 +99,11 @@ export async function handleSystemTool(name: string, args: any, ctx: ToolContext
         files: (() => {
           // A malformed configured URL makes getWebDAVClient throw —
           // availability must report that, not fail the whole call.
+          const writeEnabled = ctx.toolGroups?.has('files-write') ?? false;
           try {
-            return filesAvailabilitySection(ctx.getWebDAVClient() !== null);
+            return filesAvailabilitySection(ctx.getWebDAVClient() !== null, undefined, writeEnabled);
           } catch (e) {
-            return filesAvailabilitySection(true, e instanceof Error ? redactBearerTokens(e.message) : String(e));
+            return filesAvailabilitySection(true, e instanceof Error ? redactBearerTokens(e.message) : String(e), writeEnabled);
           }
         })(),
         capabilities: Object.keys(session.capabilities),

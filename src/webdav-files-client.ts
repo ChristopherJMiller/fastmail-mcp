@@ -1,7 +1,8 @@
 import { createObject, davRequest, getBasicAuthHeaders, type DAVResponse } from 'tsdav';
+import { ConfigError } from './config.js';
 import { compileGlob } from './file-content.js';
 import { noRedirectFetch } from './safe-fetch.js';
-import { HiddenPathError, HiddenPaths } from './webdav-paths.js';
+import { HiddenPathError, HiddenPaths, foldSegment } from './webdav-paths.js';
 
 /**
  * Minimal WebDAV file-storage client for saving attachments to cloud storage
@@ -20,6 +21,10 @@ import { HiddenPathError, HiddenPaths } from './webdav-paths.js';
  * Every operation resolves its path through resolvePath(), the single place
  * where FASTMAIL_WEBDAV_HIDDEN_PATHS is enforced. Any operation added later
  * (including MOVE/COPY, whose destinations need the same check) must too.
+ * Operations that carry a subtree (MOVE, and so delete-to-trash) also refuse
+ * a source or destination that a hidden path lies below (resolveSubtree).
+ *
+ * Nothing here ever sends DELETE. Deleting is a MOVE into the trash folder.
  */
 
 export interface WebDAVConfig {
@@ -77,6 +82,9 @@ export function sanitizeRemotePath(remotePath: string): string[] {
 /** WebDAV-backed tools, as reported by check_function_availability. */
 export const FILE_FUNCTIONS: readonly string[] = ['save_attachment_to_webdav', 'list_files', 'stat_file', 'read_file', 'find_files'];
 
+/** The files-write group's tools, reported only when that group is enabled. */
+export const FILE_WRITE_FUNCTIONS: readonly string[] = ['write_file', 'create_folder', 'move_file', 'delete_file'];
+
 /**
  * Build the `files` section for check_function_availability. Pure so it can be
  * unit-tested without importing the server entry point (which starts the
@@ -84,7 +92,7 @@ export const FILE_FUNCTIONS: readonly string[] = ['save_attachment_to_webdav', '
  * malformed FASTMAIL_WEBDAV_URL) — configured-but-broken reports unavailable
  * with the reason rather than throwing the whole availability call.
  */
-export function filesAvailabilitySection(configured: boolean, errorNote?: string): {
+export function filesAvailabilitySection(configured: boolean, errorNote?: string, writeEnabled = false): {
   available: boolean;
   functions: string[];
   note: string;
@@ -93,7 +101,7 @@ export function filesAvailabilitySection(configured: boolean, errorNote?: string
   const available = configured && !errorNote;
   return {
     available,
-    functions: [...FILE_FUNCTIONS],
+    functions: [...FILE_FUNCTIONS, ...(writeEnabled ? FILE_WRITE_FUNCTIONS : [])],
     note: available
       ? 'WebDAV file storage is configured (FASTMAIL_WEBDAV_URL)'
       : errorNote
@@ -388,7 +396,12 @@ export class WebDAVFilesClient {
 
   /** stat_file: one entry's metadata. The empty path is the base. */
   async stat(path: string): Promise<FileEntry> {
-    const segments = this.resolvePath(path, { allowBase: true });
+    return this.statSegments(this.resolvePath(path, { allowBase: true }));
+  }
+
+  /** stat of already-resolved segments. */
+  private async statSegments(segments: string[]): Promise<FileEntry> {
+    if (this.hidden.isHidden(segments)) throw new HiddenPathError();
     const url = segments.length === 0 ? this.config.baseUrl : this.urlFor(segments);
     const responses = await this.propfind(url, '0', AbortSignal.timeout(REQUEST_TIMEOUT_MS));
     const wanted = segments.map((s) => s.toLowerCase()).join('/');
@@ -517,6 +530,355 @@ export class WebDAVFilesClient {
       limits: { maxDepth: limits.maxDepth, maxEntries: limits.maxEntries, maxMatches: limits.maxMatches, timeoutMs: limits.timeoutMs },
     };
   }
+
+  // ---------- write operations (write_file, create_folder, move_file, delete_file) ----------
+  //
+  // Every precondition is checked with a PROPFIND first. The matching request
+  // headers (If-None-Match, If-Match, Overwrite: F) are sent too, but whether
+  // Fastmail Files honours them is unverified (it ignores If-None-Match on
+  // PUT), so they are a second line, never the only one.
+
+  /**
+   * resolvePath for an operation that carries a whole subtree (a MOVE source
+   * or destination): also refused when a hidden path lies below it, since
+   * moving it would carry the hidden path out, or move content into it.
+   */
+  resolveSubtree(path: string): string[] {
+    if (typeof path === 'string' && this.hidden.overlapsHidden(path)) throw new HiddenPathError();
+    const segments = this.resolvePath(path);
+    if (this.hidden.overlapsHidden(segments)) throw new HiddenPathError();
+    return segments;
+  }
+
+  /**
+   * Validate FASTMAIL_WEBDAV_TRASH_DIR into segments: a plain relative path,
+   * not the base, and not inside a hidden path. ConfigError messages never
+   * repeat the value.
+   */
+  resolveTrashDir(raw: string): string[] {
+    const trimmed = raw.replace(/^\/+/, '').replace(/\/+$/, '');
+    if (trimmed === '' || trimmed === '.') {
+      throw new ConfigError('FASTMAIL_WEBDAV_TRASH_DIR must not be the WebDAV base itself.');
+    }
+    let segments: string[];
+    try {
+      segments = sanitizeRemotePath(trimmed);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message.replace(/^remotePath /, '') : 'is invalid';
+      throw new ConfigError(`FASTMAIL_WEBDAV_TRASH_DIR must be a plain relative path: it ${reason}.`);
+    }
+    if (this.hidden.isHidden(trimmed) || this.hidden.isHidden(segments)) {
+      throw new ConfigError('FASTMAIL_WEBDAV_TRASH_DIR must not be inside a hidden path (FASTMAIL_WEBDAV_HIDDEN_PATHS).');
+    }
+    return segments;
+  }
+
+  /** stat, or null when nothing is there. */
+  private async statOrNull(segments: string[]): Promise<FileEntry | null> {
+    try {
+      return await this.statSegments(segments);
+    } catch (error) {
+      if (error instanceof WebDAVError && error.kind === 'not_found') return null;
+      throw error;
+    }
+  }
+
+  /** One request whose answer is only a status and headers; the body is discarded. */
+  private async send(method: string, url: string, headers: Record<string, string>, body?: Uint8Array<ArrayBuffer>): Promise<{ status: number; headers: Headers }> {
+    let response: Response;
+    try {
+      response = await noRedirectFetch(url, {
+        method,
+        headers: { ...this.headers, ...headers },
+        ...(body !== undefined && { body }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (error) {
+      throw asWebDAVError(error);
+    }
+    await response.body?.cancel().catch(() => {});
+    return { status: response.status, headers: response.headers };
+  }
+
+  /** Map a failed write's status to an error; `what` names the caller's path. */
+  private writeFailure(method: string, status: number, what: string): WebDAVError {
+    if (status === 401 || status === 403) return new WebDAVError('http', `WebDAV access denied (HTTP ${status})`, status);
+    if (status === 404) return new WebDAVError('not_found', 'Not found');
+    if (status === 409) return new WebDAVError('parent_missing', `Parent folder does not exist: ${what}`);
+    if (status === 412) return new WebDAVError('etag_mismatch', `${what} changed on the server; nothing was written. Look at it again before retrying.`, status);
+    if (status === 423) return new WebDAVError('http', `${what} is locked on the server (HTTP 423)`, status);
+    if (status === 507) return new WebDAVError('http', 'The storage is full (HTTP 507)', status);
+    return new WebDAVError('http', `WebDAV ${method} failed: HTTP ${status}`, status);
+  }
+
+  /**
+   * Make sure a folder exists. With `create`, missing folders are made with
+   * MKCOL, outermost first, and their paths appended to `created`; without it
+   * a missing folder is a parent_missing error. A file in the way is never
+   * replaced.
+   */
+  private async ensureFolder(segments: string[], create: boolean, created: string[]): Promise<void> {
+    if (segments.length === 0) return;
+    if (this.hidden.isHidden(segments)) throw new HiddenPathError();
+    const entry = await this.statOrNull(segments);
+    const shown = segments.join('/');
+    if (entry) {
+      if (entry.type !== 'directory') throw new WebDAVError('parent_missing', `Not a folder: ${shown} is a file`);
+      return;
+    }
+    if (!create) throw new WebDAVError('parent_missing', `Parent folder does not exist: ${shown}`);
+    await this.ensureFolder(segments.slice(0, -1), true, created);
+    const { status } = await this.send('MKCOL', this.collectionUrlFor(segments), {});
+    if (status === 405) {
+      // Created meanwhile by someone else: fine if it is a folder.
+      const now = await this.statOrNull(segments);
+      if (now?.type === 'directory') return;
+      throw new WebDAVError('parent_missing', `Not a folder: ${shown}`);
+    }
+    if (status !== 201) throw this.writeFailure('MKCOL', status, shown);
+    created.push(shown);
+  }
+
+  /**
+   * write_file: create a file, or replace one whose current etag matches
+   * expectedEtag. The parent folder must exist unless createParents.
+   */
+  async writeFile(path: string, data: Uint8Array<ArrayBuffer>, options: {
+    contentType: string;
+    createParents?: boolean;
+    overwrite?: boolean;
+    expectedEtag?: string;
+  }): Promise<WriteResult> {
+    const segments = this.resolvePath(path);
+    const shown = segments.join('/');
+    const createdFolders: string[] = [];
+    await this.ensureFolder(segments.slice(0, -1), options.createParents === true, createdFolders);
+
+    // Re-checked immediately before the PUT.
+    const current = await this.statOrNull(segments);
+    const headers: Record<string, string> = { 'Content-Type': options.contentType };
+    if (current) {
+      if (current.type === 'directory') throw new WebDAVError('exists', `A folder exists at ${shown}; write_file writes files only.`);
+      if (!options.overwrite) {
+        throw new WebDAVError('exists', `File already exists: ${shown}. To replace it, pass overwrite: true and expected_etag set to its current etag (from stat_file or list_files).`);
+      }
+      checkEtag(current, options.expectedEtag, shown);
+      if (isStrongEtag(current.etag)) headers['If-Match'] = current.etag as string;
+    } else {
+      if (options.overwrite || options.expectedEtag !== undefined) {
+        throw new WebDAVError('etag_mismatch', `${shown} does not exist (any more), so expected_etag cannot match. To create it, call again without overwrite and expected_etag.`);
+      }
+      headers['If-None-Match'] = '*';
+    }
+
+    const response = await this.send('PUT', this.urlFor(segments), headers, data);
+    if (response.status === 412 && !current) {
+      throw new WebDAVError('exists', `File already exists: ${shown} (created meanwhile); nothing was written.`);
+    }
+    if (response.status !== 200 && response.status !== 201 && response.status !== 204) {
+      throw this.writeFailure('PUT', response.status, shown);
+    }
+    const after = await this.statOrNull(segments).catch(() => null);
+    return {
+      path: after?.path ?? shown,
+      type: 'file',
+      action: current ? 'overwritten' : 'created',
+      bytes: data.byteLength,
+      contentType: options.contentType,
+      etag: after?.etag ?? response.headers.get('etag'),
+      modified: after?.modified ?? httpDate(response.headers.get('last-modified')),
+      ...(current && { previousEtag: current.etag }),
+      createdFolders,
+    };
+  }
+
+  /** create_folder: MKCOL one folder. Its parent must exist unless createParents. */
+  async createFolder(path: string, options: { createParents?: boolean } = {}): Promise<WriteResult> {
+    const segments = this.resolvePath(path);
+    const shown = segments.join('/');
+    const existing = await this.statOrNull(segments);
+    if (existing) {
+      throw new WebDAVError('exists', existing.type === 'directory' ? `Folder already exists: ${shown}` : `A file exists at ${shown}`);
+    }
+    const createdFolders: string[] = [];
+    await this.ensureFolder(segments.slice(0, -1), options.createParents === true, createdFolders);
+    const { status } = await this.send('MKCOL', this.collectionUrlFor(segments), {});
+    if (status === 405) throw new WebDAVError('exists', `Something already exists at ${shown}`);
+    if (status !== 201) throw this.writeFailure('MKCOL', status, shown);
+    const after = await this.statOrNull(segments).catch(() => null);
+    return {
+      path: after?.path ?? shown,
+      type: 'directory',
+      action: 'created',
+      etag: null,
+      modified: after?.modified ?? null,
+      createdFolders,
+    };
+  }
+
+  /** One MOVE, never onto an existing destination. */
+  private async moveSegments(from: string[], to: string[], type: FileEntry['type'], ifMatch: string | null): Promise<void> {
+    const isDir = type === 'directory';
+    const headers: Record<string, string> = {
+      Destination: isDir ? this.collectionUrlFor(to) : this.urlFor(to),
+      Overwrite: 'F',
+      ...(isDir && { Depth: 'infinity' }),
+      ...(ifMatch && { 'If-Match': ifMatch }),
+    };
+    const { status } = await this.send('MOVE', isDir ? this.collectionUrlFor(from) : this.urlFor(from), headers);
+    if (status === 412) {
+      throw new WebDAVError(ifMatch ? 'etag_mismatch' : 'exists', ifMatch
+        ? `${from.join('/')} changed on the server; nothing was moved.`
+        : `Destination already exists: ${to.join('/')}`);
+    }
+    if (status === 409) throw new WebDAVError('parent_missing', `Parent folder does not exist: ${to.slice(0, -1).join('/')}`);
+    if (status !== 201 && status !== 204) throw this.writeFailure('MOVE', status, from.join('/'));
+  }
+
+  /**
+   * move_file: MOVE a file or folder (with everything in it) to a path that
+   * does not exist yet. The destination's parent must exist unless
+   * createParents.
+   */
+  async move(path: string, destination: string, options: { createParents?: boolean } = {}): Promise<WriteResult> {
+    const from = this.resolveSubtree(path);
+    const to = this.resolveSubtree(destination);
+    const foldedFrom = from.map(foldSegment);
+    const foldedTo = to.map(foldSegment);
+    if (foldedTo.length === foldedFrom.length && isFoldedPrefix(foldedFrom, foldedTo)) {
+      throw new WebDAVError('refused', 'The destination is the source itself (names compare case-insensitively). To change only the case of a name, move it to a temporary name first.');
+    }
+    if (isFoldedPrefix(foldedFrom, foldedTo)) {
+      throw new WebDAVError('refused', `Cannot move ${from.join('/')} into itself or below itself.`);
+    }
+    const source = await this.statOrNull(from);
+    if (!source) throw new WebDAVError('not_found', 'Not found');
+    const createdFolders: string[] = [];
+    await this.ensureFolder(to.slice(0, -1), options.createParents === true, createdFolders);
+    if (await this.statOrNull(to)) throw new WebDAVError('exists', `Destination already exists: ${to.join('/')}`);
+    await this.moveSegments(from, to, source.type, null);
+    const after = await this.statOrNull(to).catch(() => null);
+    return {
+      from: from.join('/'),
+      path: after?.path ?? to.join('/'),
+      type: source.type,
+      action: 'moved',
+      etag: after?.etag ?? null,
+      modified: after?.modified ?? null,
+      createdFolders,
+    };
+  }
+
+  /**
+   * delete_file: never a DELETE. The file or folder is MOVEd to
+   * <trashDir>/<UTC timestamp>/<its path>, from where move_file restores it.
+   */
+  async trash(path: string, trashDir: string, options: { expectedEtag?: string; now?: Date } = {}): Promise<WriteResult> {
+    const from = this.resolveSubtree(path);
+    const shown = from.join('/');
+    const trashSegments = this.resolveTrashDir(trashDir);
+    const foldedFrom = from.map(foldSegment);
+    const foldedTrash = trashSegments.map(foldSegment);
+    if (isFoldedPrefix(foldedFrom, foldedTrash)) {
+      throw new WebDAVError('refused', `Cannot delete ${shown}: it is or contains the trash folder.`);
+    }
+    if (isFoldedPrefix(foldedTrash, foldedFrom)) {
+      throw new WebDAVError('refused', `${shown} is already in the trash folder. Nothing is deleted permanently through this connector; empty the trash in the storage's own interface.`);
+    }
+    const to = [...trashSegments, trashStamp(options.now ?? new Date()), ...from];
+    let checked: string[];
+    try {
+      checked = this.resolveSubtree(to.join('/'));
+    } catch (error) {
+      if (error instanceof HiddenPathError) throw error;
+      throw new WebDAVError('refused', `Cannot delete ${shown}: its path in the trash would be too long.`);
+    }
+
+    const source = await this.statOrNull(from);
+    if (!source) throw new WebDAVError('not_found', 'Not found');
+    if (options.expectedEtag !== undefined) checkEtag(source, options.expectedEtag, shown);
+    const createdFolders: string[] = [];
+    await this.ensureFolder(checked.slice(0, -1), true, createdFolders);
+    if (await this.statOrNull(checked)) throw new WebDAVError('exists', `Destination already exists: ${checked.join('/')}`);
+    let ifMatch: string | null = null;
+    if (options.expectedEtag !== undefined) {
+      // Re-checked immediately before the MOVE: making the trash folders took time.
+      const again = await this.statOrNull(from);
+      if (!again) throw new WebDAVError('not_found', 'Not found');
+      checkEtag(again, options.expectedEtag, shown);
+      if (isStrongEtag(again.etag)) ifMatch = again.etag;
+    }
+    await this.moveSegments(from, checked, source.type, ifMatch);
+    return {
+      path: shown,
+      type: source.type,
+      action: 'moved_to_trash',
+      trashedTo: checked.join('/'),
+      etag: null,
+      modified: null,
+      createdFolders,
+    };
+  }
+}
+
+/** What a write tool reports. */
+export interface WriteResult {
+  /** Where the file or folder now is (for delete_file: where it was). */
+  path: string;
+  type: FileEntry['type'];
+  action: 'created' | 'overwritten' | 'moved' | 'moved_to_trash';
+  /** move_file: where it was. */
+  from?: string;
+  /** delete_file: where it is now; move it back from here to restore it. */
+  trashedTo?: string;
+  bytes?: number;
+  contentType?: string;
+  /** The new etag, when the server reports one (never for folders). */
+  etag: string | null;
+  previousEtag?: string | null;
+  modified: string | null;
+  /** Folders made on the way (create_parents, or the trash folders). */
+  createdFolders: string[];
+}
+
+function isFoldedPrefix(prefix: readonly string[], path: readonly string[]): boolean {
+  return prefix.length <= path.length && prefix.every((segment, i) => path[i] === segment);
+}
+
+/** The opaque part of an etag, for weak comparison (RFC 9110 8.8.3.2). */
+function opaqueTag(etag: string): string {
+  return etag.trim().replace(/^W\//, '').replace(/^"(.*)"$/, '$1');
+}
+
+export function isStrongEtag(etag: string | null | undefined): boolean {
+  return typeof etag === 'string' && /^"[^"]*"$/.test(etag.trim());
+}
+
+/** Refuse unless the entry is a file whose etag matches `expected`. */
+function checkEtag(entry: FileEntry, expected: string | undefined, shown: string): void {
+  if (entry.type === 'directory') {
+    throw new WebDAVError('refused', `${shown} is a folder; folders have no etag, so expected_etag cannot be checked for it.`);
+  }
+  if (expected === undefined || expected.trim() === '') {
+    throw new WebDAVError('etag_mismatch', `expected_etag is required to replace ${shown}.`);
+  }
+  if (!entry.etag) {
+    throw new WebDAVError('etag_mismatch', `The server reports no etag for ${shown}, so it cannot be checked; nothing was changed.`);
+  }
+  if (opaqueTag(entry.etag) !== opaqueTag(expected)) {
+    throw new WebDAVError('etag_mismatch', `${shown} has changed: its etag is now ${entry.etag}, not ${expected.trim()}. Look at it again before retrying.`);
+  }
+}
+
+/** A UTC timestamp usable as a folder name everywhere (no colons). */
+export function trashStamp(now: Date): string {
+  return now.toISOString().replace(/:/g, '-');
+}
+
+function httpDate(value: string | null): string | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
 }
 
 export interface FileEntry {
@@ -559,7 +921,10 @@ const PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?>'
   + '<d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getetag/><d:getcontenttype/>'
   + '</d:prop></d:propfind>';
 
-export type WebDAVErrorKind = 'not_found' | 'not_directory' | 'is_directory' | 'too_large' | 'timeout' | 'http';
+export type WebDAVErrorKind =
+  | 'not_found' | 'not_directory' | 'is_directory' | 'too_large' | 'timeout' | 'http'
+  // Write refusals; their messages name only the caller's own paths.
+  | 'exists' | 'parent_missing' | 'etag_mismatch' | 'refused';
 
 /** A WebDAV failure whose message carries no URL or credential. */
 export class WebDAVError extends Error {

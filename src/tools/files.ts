@@ -8,7 +8,7 @@ export const TEXT_MAX_BYTES = 1024 * 1024;
 /** Images are returned as image content up to this size; larger ones as metadata. */
 export const IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 
-const PATH_NOTE = 'Paths are relative to the configured WebDAV base (for Fastmail, the root of Files); "" or "/" is the base itself.';
+export const PATH_NOTE = 'Paths are relative to the configured WebDAV base (for Fastmail, the root of Files); "" or "/" is the base itself.';
 
 export function getFileToolDefinitions(): any[] {
   return [
@@ -64,7 +64,7 @@ export function getFileToolDefinitions(): any[] {
  * dropped ("/Documents/" is "Documents"). The client's resolver does all the
  * validation and the hidden-path check.
  */
-function toolPath(value: unknown, required: boolean): string {
+export function toolPath(value: unknown, required: boolean): string {
   if (value === undefined || value === null) {
     if (required) throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'path is required');
     return '';
@@ -76,7 +76,7 @@ function toolPath(value: unknown, required: boolean): string {
   return trimmed === '.' ? '' : trimmed;
 }
 
-function requireClient(ctx: ToolContext): WebDAVFilesClient {
+export function requireClient(ctx: ToolContext): WebDAVFilesClient {
   const client = ctx.getWebDAVClient();
   if (!client) {
     throw new ProtocolError(
@@ -89,7 +89,7 @@ function requireClient(ctx: ToolContext): WebDAVFilesClient {
 
 // Caller mistakes become InvalidParams naming the caller's own path; server
 // failures pass through as plain errors (redacted by the tools/call wrapper).
-function mapError(error: unknown, path: string): never {
+export function mapError(error: unknown, path: string): never {
   if (error instanceof WebDAVError) {
     const shown = path === '' ? '(base)' : path;
     switch (error.kind) {

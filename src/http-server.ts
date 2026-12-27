@@ -17,15 +17,17 @@ import { Readable } from 'node:stream';
 import { createMcpHandler, type McpServerFactory } from '@modelcontextprotocol/server';
 import { redactBearerTokens } from './coerce.js';
 import type { AuthOutcome } from './http-auth.js';
-import type { ListenAddress } from './config.js';
-
-/** Tool-call requests are small; anything bigger is refused with 413. */
-const MAX_REQUEST_BODY_BYTES = 1024 * 1024;
+import { BASE_REQUEST_BODY_BYTES, type ListenAddress } from './config.js';
 
 export interface HttpAppOptions {
   factory: McpServerFactory;
   authenticate: (request: Request) => Promise<AuthOutcome>;
   log?: (entry: Record<string, unknown>) => void;
+  /**
+   * Bodies over this are refused with 413. Default BASE_REQUEST_BODY_BYTES;
+   * the entry point derives it from FASTMAIL_MAX_UPLOAD_BYTES (requestBodyLimit).
+   */
+  maxRequestBodyBytes?: number;
 }
 
 export interface HttpApp {
@@ -41,7 +43,7 @@ function textResponse(status: number, body: string, headers: Record<string, stri
 export function createHttpApp(options: HttpAppOptions): HttpApp {
   const log = options.log ?? (() => {});
   const mcp = createMcpHandler(options.factory, {
-    maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
+    maxRequestBodySize: options.maxRequestBodyBytes ?? BASE_REQUEST_BODY_BYTES,
     onerror: (error) => log({ event: 'mcp_error', error: redactBearerTokens(error.message) }),
     logger: {
       debug: () => {},

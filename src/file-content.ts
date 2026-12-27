@@ -83,6 +83,26 @@ export function imageMimeType(contentType: string | null | undefined, name: stri
   return IMAGE_TYPES[extensionOf(name)] ?? null;
 }
 
+const TEXT_TYPES: Record<string, string> = {
+  md: 'text/markdown', markdown: 'text/markdown', html: 'text/html', htm: 'text/html', css: 'text/css',
+  csv: 'text/csv', tsv: 'text/tab-separated-values', ics: 'text/calendar', vcf: 'text/vcard',
+  json: 'application/json', xml: 'application/xml', yaml: 'application/yaml', yml: 'application/yaml',
+  svg: 'image/svg+xml', js: 'text/javascript', mjs: 'text/javascript',
+};
+
+/**
+ * The media type write_file stores when the caller gives none: from the
+ * extension, with charset=utf-8 for text written from `content`.
+ */
+export function guessContentType(name: string, fromText: boolean): string {
+  const ext = extensionOf(name);
+  if (IMAGE_TYPES[ext]) return IMAGE_TYPES[ext];
+  if (ext === 'pdf') return 'application/pdf';
+  const textType = TEXT_TYPES[ext] ?? (fromText || TEXT_EXTENSIONS.has(ext) ? 'text/plain' : null);
+  if (!textType) return 'application/octet-stream';
+  return fromText ? `${textType}; charset=utf-8` : textType;
+}
+
 function charsetOf(contentType: string | null | undefined): string | null {
   if (!contentType) return null;
   const match = /;\s*charset\s*=\s*"?([^";\s]+)"?/i.exec(contentType);

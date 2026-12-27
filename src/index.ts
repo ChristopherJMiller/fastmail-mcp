@@ -19,7 +19,7 @@ import {
   toolGroupsExplicit,
   type ToolGroup,
 } from './tools/index.js';
-import { ConfigError, parseHttpAddr, readHttpAuthConfig } from './config.js';
+import { ConfigError, parseHttpAddr, readFilesConfig, readHttpAuthConfig, requestBodyLimit } from './config.js';
 import { FileEmailAllowList, OidcTokenVerifier, authenticateRequest, discoverJwksUri } from './http-auth.js';
 import { createHttpApp, startHttpServer } from './http-server.js';
 import { pathToFileURL } from 'node:url';
@@ -299,6 +299,11 @@ export function preflightToolConfig(groups: ReadonlySet<ToolGroup>, strict: bool
       'FASTMAIL_WEBDAV_URL, FASTMAIL_WEBDAV_USERNAME and FASTMAIL_WEBDAV_PASSWORD are required by the files tool group.',
     );
   }
+  if (groups.has('files') || groups.has('files-write')) {
+    // Limits and the trash folder: a bad value stops startup.
+    const files = readFilesConfig();
+    if (groups.has('files-write') && dav) dav.resolveTrashDir(files.trashDir);
+  }
 }
 
 function logLine(entry: Record<string, unknown>): void {
@@ -343,6 +348,9 @@ async function runHttpServer(rawAddr: string, groups: ReadonlySet<ToolGroup>): P
     factory: () => createServer(),
     authenticate: (request) => authenticateRequest(request, verifier),
     log: logLine,
+    // Big enough for a base64 upload at FASTMAIL_MAX_UPLOAD_BYTES when the
+    // write tools are on; the 1 MiB base cap otherwise.
+    maxRequestBodyBytes: requestBodyLimit(readFilesConfig().maxUploadBytes, groups.has('files-write')),
   });
   const httpServer = await startHttpServer(app, address, logLine);
   const bound = httpServer.address();

@@ -104,3 +104,76 @@ export function readHttpAuthConfig(env: NodeJS.ProcessEnv = process.env): HttpAu
 export function isLoopbackHost(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1';
 }
+
+const MIB = 1024 * 1024;
+
+/** Bounds on PDF text extraction in read_file. */
+export interface PdfLimits {
+  /** FASTMAIL_PDF_MAX_BYTES: larger PDFs are not downloaded. */
+  maxBytes: number;
+  /** FASTMAIL_PDF_MAX_PAGES: pages after this are not read. */
+  maxPages: number;
+  /** FASTMAIL_PDF_MAX_CHARS: the returned text is cut here. */
+  maxChars: number;
+  /** FASTMAIL_PDF_TIMEOUT_MS: wall-clock limit; the worker is then terminated. */
+  timeoutMs: number;
+}
+
+/** Settings of the files and files-write tool groups. */
+export interface FilesConfig {
+  /** FASTMAIL_MAX_UPLOAD_BYTES: the largest file write_file accepts (decoded size). */
+  maxUploadBytes: number;
+  /**
+   * FASTMAIL_WEBDAV_TRASH_DIR, relative to the WebDAV base, where delete_file
+   * moves things. Validated against the hidden paths by the WebDAV client.
+   */
+  trashDir: string;
+  pdf: PdfLimits;
+}
+
+export const FILES_CONFIG_DEFAULTS: FilesConfig = {
+  maxUploadBytes: 8 * MIB,
+  trashDir: 'Trash/fastmail-mcp',
+  pdf: { maxBytes: 25 * MIB, maxPages: 200, maxChars: 200_000, timeoutMs: 20_000 },
+};
+
+function boundedInt(env: NodeJS.ProcessEnv, key: string, fallback: number, max: number): number {
+  const raw = envValue(env, key);
+  if (raw === undefined) return fallback;
+  const value = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(value) || value < 1 || value > max) {
+    throw new ConfigError(`${key} must be a whole number from 1 to ${max}.`);
+  }
+  return value;
+}
+
+/** Read the file tools' limits and trash folder; an unusable value is a ConfigError. */
+export function readFilesConfig(env: NodeJS.ProcessEnv = process.env): FilesConfig {
+  const d = FILES_CONFIG_DEFAULTS;
+  const trashDir = (envValue(env, 'FASTMAIL_WEBDAV_TRASH_DIR') ?? d.trashDir).replace(/^\/+/, '').replace(/\/+$/, '');
+  return {
+    maxUploadBytes: boundedInt(env, 'FASTMAIL_MAX_UPLOAD_BYTES', d.maxUploadBytes, 64 * MIB),
+    trashDir,
+    pdf: {
+      maxBytes: boundedInt(env, 'FASTMAIL_PDF_MAX_BYTES', d.pdf.maxBytes, 256 * MIB),
+      maxPages: boundedInt(env, 'FASTMAIL_PDF_MAX_PAGES', d.pdf.maxPages, 10_000),
+      maxChars: boundedInt(env, 'FASTMAIL_PDF_MAX_CHARS', d.pdf.maxChars, 10_000_000),
+      timeoutMs: boundedInt(env, 'FASTMAIL_PDF_TIMEOUT_MS', d.pdf.timeoutMs, 600_000),
+    },
+  };
+}
+
+/** The HTTP request body cap without the write tools: tool calls are small. */
+export const BASE_REQUEST_BODY_BYTES = MIB;
+/** Room for the JSON-RPC envelope and the other arguments around an upload. */
+const REQUEST_OVERHEAD_BYTES = 64 * 1024;
+
+/**
+ * The HTTP request body cap. With the write tools enabled it must hold a
+ * base64 upload (content_base64) of FASTMAIL_MAX_UPLOAD_BYTES plus the
+ * request around it; otherwise it stays at the base cap.
+ */
+export function requestBodyLimit(maxUploadBytes: number, writeEnabled: boolean): number {
+  if (!writeEnabled) return BASE_REQUEST_BODY_BYTES;
+  return Math.max(BASE_REQUEST_BODY_BYTES, 4 * Math.ceil(maxUploadBytes / 3) + REQUEST_OVERHEAD_BYTES);
+}

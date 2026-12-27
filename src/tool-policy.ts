@@ -105,11 +105,30 @@ const DESTRUCTIVE_TOOLS = [
   'test_bulk_operations',
 ];
 
+// The files-write group, classified one by one. Each tool refuses rather than
+// repeats: write_file will not replace a file without a matching etag (which
+// the first write changed), create_folder will not make an existing folder,
+// and move_file and delete_file need a source the first call moved away. So
+// a repeated call with the same arguments has no further effect, and all four
+// are idempotent.
+const FILES_WRITE_ANNOTATIONS: Record<string, ToolAnnotations> = {
+  // Creates, or with overwrite: true replaces, a file. One tool cannot change
+  // its annotations per call, so the replacing case decides: destructive.
+  write_file: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  create_folder: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  // Never onto an existing destination, so nothing is lost.
+  move_file: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  // Moves into the trash folder (recoverable), but the file is gone from where
+  // the user had it.
+  delete_file: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+};
+
 export const TOOL_ANNOTATIONS: Record<string, ToolAnnotations> = Object.fromEntries([
   ...READ_ONLY_TOOLS.map((name) => [name, READ_ONLY] as const),
   ...ADDITIVE_TOOLS.map((name) => [name, ADDITIVE] as const),
   ...ADDITIVE_IDEMPOTENT_TOOLS.map((name) => [name, ADDITIVE_IDEMPOTENT] as const),
   ...DESTRUCTIVE_TOOLS.map((name) => [name, DESTRUCTIVE] as const),
+  ...Object.entries(FILES_WRITE_ANNOTATIONS),
 ]);
 
 /**
@@ -127,6 +146,9 @@ export const CONFIRM_GATED_TOOLS: ReadonlySet<string> = new Set([
   'test_bulk_operations',
   'save_attachment_to_webdav',
   'download_attachment',
+  // Gated only when overwrite is true.
+  'write_file',
+  'delete_file',
 ]);
 
 /**
