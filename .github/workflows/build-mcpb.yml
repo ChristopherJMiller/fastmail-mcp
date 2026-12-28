@@ -64,7 +64,8 @@ jobs:
 
   release:
     needs: decide
-    if: needs.decide.outputs.release == 'true'
+    # Forks run the checks but never publish.
+    if: github.repository == 'MadLlama25/fastmail-mcp' && needs.decide.outputs.release == 'true'
     runs-on: ubuntu-latest
     # Only this job tags and publishes, so only this job needs write.
     permissions:
