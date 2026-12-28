@@ -1,5 +1,45 @@
 import { JmapClient, JmapRequest, QueryResult } from './jmap-client.js';
 
+export interface AddressInput {
+  full?: string;
+  street?: string;
+  locality?: string;
+  region?: string;
+  postcode?: string;
+  country?: string;
+  countryCode?: string;
+  label?: string;
+}
+
+/** A JSContact Address (RFC 9553), from free text, separate parts, or both. */
+function buildAddress(address: AddressInput): Record<string, any> {
+  const components = ([
+    ['name', address.street],
+    ['locality', address.locality],
+    ['region', address.region],
+    ['postcode', address.postcode],
+    ['country', address.country],
+  ] as const).filter(([, value]) => value).map(([kind, value]) => ({ kind, value }));
+  if (!address.full && components.length === 0) {
+    throw new Error('Each address needs full, or at least one of street, locality, region, postcode, country');
+  }
+  return {
+    ...(address.full && { full: address.full }),
+    ...(components.length && { components }),
+    ...(address.countryCode && { countryCode: address.countryCode.toLowerCase() }),
+    ...(address.label && { label: address.label }),
+  };
+}
+
+function buildBirthday(value: string): Record<string, any> {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  const date = match ? new Date(`${value}T00:00:00Z`) : null;
+  if (!match || !date || Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value) {
+    throw new Error('birthday must be a valid date as YYYY-MM-DD');
+  }
+  return { a0: { kind: 'birth', date: { year: Number(match[1]), month: Number(match[2]), day: Number(match[3]) } } };
+}
+
 export class ContactsCalendarClient extends JmapClient {
   
   private async checkContactsPermission(): Promise<boolean> {
@@ -299,8 +339,10 @@ export class ContactsCalendarClient extends JmapClient {
     name?: { given?: string; surname?: string; full?: string };
     emails?: Array<{ address: string; label?: string }>;
     phones?: Array<{ number: string; label?: string }>;
-    addresses?: Array<{ full: string; label?: string }>;
+    addresses?: AddressInput[];
     notes?: string;
+    company?: string;
+    birthday?: string;
   }, options: { patch?: boolean } = {}): Record<string, any> {
     const card: Record<string, any> = {};
     const isPatch = options.patch === true;
@@ -323,7 +365,7 @@ export class ContactsCalendarClient extends JmapClient {
     };
     const emails = toIdMap(input.emails, 'e');
     const phones = toIdMap(input.phones, 'p');
-    const addresses = toIdMap(input.addresses, 'a');
+    const addresses = toIdMap(input.addresses?.map(buildAddress), 'a');
     if (emails !== undefined) card.emails = emails;
     if (phones !== undefined) card.phones = phones;
     if (addresses !== undefined) card.addresses = addresses;
@@ -334,6 +376,10 @@ export class ContactsCalendarClient extends JmapClient {
         card.notes = { n0: { note: input.notes } };
       }
     }
+    if (input.company) card.organizations = { o0: { name: input.company } };
+    else if (input.company === '' && isPatch) card.organizations = null;
+    if (input.birthday) card.anniversaries = buildBirthday(input.birthday);
+    else if (input.birthday === '' && isPatch) card.anniversaries = null;
 
     return card;
   }
@@ -342,8 +388,10 @@ export class ContactsCalendarClient extends JmapClient {
     name?: { given?: string; surname?: string; full?: string };
     emails?: Array<{ address: string; label?: string }>;
     phones?: Array<{ number: string; label?: string }>;
-    addresses?: Array<{ full: string; label?: string }>;
+    addresses?: AddressInput[];
     notes?: string;
+    company?: string;
+    birthday?: string;
     addressBookId?: string;
   }): Promise<string> {
     const hasName = !!(input.name?.full || input.name?.given || input.name?.surname);
@@ -383,14 +431,16 @@ export class ContactsCalendarClient extends JmapClient {
     name?: { given?: string; surname?: string; full?: string };
     emails?: Array<{ address: string; label?: string }>;
     phones?: Array<{ number: string; label?: string }>;
-    addresses?: Array<{ full: string; label?: string }>;
+    addresses?: AddressInput[];
     notes?: string;
+    company?: string;
+    birthday?: string;
     expectState?: string;
   }): Promise<void> {
     const { expectState, ...fields } = patch;
     const patchObject = this.buildCardProperties(fields, { patch: true });
     if (Object.keys(patchObject).length === 0) {
-      throw new Error('At least one field to update must be provided (name, emails, phones, addresses, or notes)');
+      throw new Error('At least one field to update must be provided (name, emails, phones, addresses, notes, company, or birthday)');
     }
 
     const accountId = await this.contactsAccountId();
@@ -420,6 +470,77 @@ export class ContactsCalendarClient extends JmapClient {
     if (result.notUpdated?.[id]) {
       const err = result.notUpdated[id];
       throw new Error(`Failed to update contact: ${err.type}${err.description ? ' - ' + err.description : ''}`);
+    }
+  }
+
+  async getAddressBooks(): Promise<any[]> {
+    const accountId = await this.contactsAccountId();
+    const response = await this.makeRequest({
+      using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:contacts'],
+      methodCalls: [['AddressBook/get', { accountId }, 'addressBooks']],
+    });
+    return this.getListResult(response, 0);
+  }
+
+  async getContactGroups(limit: number = 50): Promise<QueryResult> {
+    const accountId = await this.contactsAccountId();
+    const response = await this.makeRequest({
+      using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:contacts'],
+      methodCalls: [
+        ['ContactCard/query', { accountId, filter: { kind: 'group' }, limit, calculateTotal: true }, 'query'],
+        ['ContactCard/get', { accountId, '#ids': { resultOf: 'query', name: 'ContactCard/query', path: '/ids' } }, 'groups'],
+      ],
+    });
+    return this.getQueryResult(response, 0, 1);
+  }
+
+  /** Members are keyed by contact uid, not by JMAP id. */
+  async createContactGroup(group: { name: string; memberUids?: string[]; addressBookId?: string }): Promise<string> {
+    const accountId = await this.contactsAccountId();
+    const card = {
+      '@type': 'Card',
+      version: '1.0',
+      kind: 'group',
+      name: { full: group.name },
+      members: Object.fromEntries((group.memberUids ?? []).map((uid) => [uid, true])),
+      ...(group.addressBookId && { addressBookIds: { [group.addressBookId]: true } }),
+    };
+    const response = await this.makeRequest({
+      using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:contacts'],
+      methodCalls: [['ContactCard/set', { accountId, create: { newGroup: card } }, 'createGroup']],
+    });
+    const result = this.getMethodResult(response, 0);
+    const failure = result.notCreated?.newGroup;
+    if (failure) {
+      throw new Error(`Failed to create contact group: ${failure.type}${failure.description ? ' - ' + failure.description : ''}`);
+    }
+    const id = result.created?.newGroup?.id;
+    if (!id) throw new Error('Contact group creation returned no id');
+    return id;
+  }
+
+  async setGroupMembership(groupId: string, contactUids: string[], member: boolean): Promise<void> {
+    const accountId = await this.contactsAccountId();
+    const using = ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:contacts'];
+    // Patching members on an ordinary contact would corrupt it, so check first.
+    const current = this.getListResult(await this.makeRequest({
+      using,
+      methodCalls: [['ContactCard/get', { accountId, ids: [groupId], properties: ['id', 'kind'] }, 'g']],
+    }), 0)[0];
+    if (!current) throw new Error(`Contact group not found: ${groupId}`);
+    if (current.kind !== 'group') throw new Error(`Not a contact group: ${groupId}`);
+
+    // Patch keys are JSON Pointers, so ~ and / inside a uid need escaping.
+    const patch = Object.fromEntries(contactUids.map((uid) => [
+      `members/${uid.replace(/~/g, '~0').replace(/\//g, '~1')}`, member ? true : null,
+    ]));
+    const response = await this.makeRequest({
+      using,
+      methodCalls: [['ContactCard/set', { accountId, update: { [groupId]: patch } }, 'groupMembers']],
+    });
+    const failure = this.getMethodResult(response, 0).notUpdated?.[groupId];
+    if (failure) {
+      throw new Error(`Failed to update contact group: ${failure.type}${failure.description ? ' - ' + failure.description : ''}`);
     }
   }
 

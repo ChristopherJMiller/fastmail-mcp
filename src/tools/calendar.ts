@@ -106,6 +106,44 @@ export function getCalendarToolDefinitions(): any[] {
             },
             description: 'Event participants (optional). Automatically adds ORGANIZER from CalDAV username.',
           },
+          status: { type: 'string', enum: ['confirmed', 'tentative', 'cancelled'], description: 'Event status (optional)' },
+          privacy: { type: 'string', enum: ['public', 'private', 'secret'], description: 'Event privacy (optional)' },
+          alerts: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                minutesBefore: { type: 'number', description: 'Minutes before the start' },
+                type: { type: 'string', enum: ['display', 'email'], description: 'Default: display' },
+              },
+              required: ['minutesBefore'],
+            },
+            description: 'Reminders, e.g. [{"minutesBefore": 15}] (optional)',
+          },
+          recurrence: {
+            type: 'object',
+            properties: {
+              frequency: { type: 'string', enum: ['yearly', 'monthly', 'weekly', 'daily', 'hourly'] },
+              interval: { type: 'number', description: 'Repeat every N periods (default 1)' },
+              count: { type: 'number', description: 'Number of occurrences; not together with until' },
+              until: { type: 'string', description: 'Last date or date-time (ISO 8601); a bare date includes that day' },
+              byDay: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    day: { type: 'string', enum: ['mo', 'tu', 'we', 'th', 'fr', 'sa', 'su'] },
+                    nthOfPeriod: { type: 'number', description: 'e.g. 2 for the second, -1 for the last; monthly or yearly only' },
+                  },
+                  required: ['day'],
+                },
+              },
+              byMonth: { type: 'array', items: { type: 'number' }, description: 'Months, 1-12' },
+              byMonthDay: { type: 'array', items: { type: 'number' }, description: 'Days of the month, 1-31, or negative from the end' },
+            },
+            required: ['frequency'],
+            description: 'Repeat rule (optional). Set timeZone as well so the event keeps its local time across DST.',
+          },
         },
         required: ['calendarId', 'title', 'start', 'end'],
       },
@@ -233,7 +271,7 @@ export async function handleCalendarTool(name: string, args: any, ctx: ToolConte
     }
 
     case 'create_calendar_event': {
-      const { calendarId, title, description, start, end, location, transparency, timeZone, participants } = args as any;
+      const { calendarId, title, description, start, end, location, transparency, timeZone, participants, status, privacy, alerts, recurrence } = args as any;
       if (!calendarId || !title || !start || !end) {
         throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'calendarId, title, start, and end are required');
       }
@@ -242,7 +280,7 @@ export async function handleCalendarTool(name: string, args: any, ctx: ToolConte
         throw new ProtocolError(ProtocolErrorCode.InvalidRequest, CALDAV_NOT_CONFIGURED);
       }
       const eventId = await davClient.createCalendarEvent({
-        calendarId, title, description, start, end, location, transparency, timeZone, participants,
+        calendarId, title, description, start, end, location, transparency, timeZone, participants, status, privacy, alerts, recurrence,
       });
       return textResult(`Calendar event created. Event ID: ${eventId}`);
     }

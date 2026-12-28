@@ -3,6 +3,7 @@ import { type FilesConfig, readFilesConfig } from '../config.js';
 import { JmapClient, type QueryResult } from '../jmap-client.js';
 import type { ContactsCalendarClient } from '../contacts-calendar.js';
 import type { CalDAVCalendarClient } from '../caldav-client.js';
+import type { SieveClient } from '../sieve-client.js';
 import type { WebDAVFilesClient } from '../webdav-files-client.js';
 
 export type ToolContent =
@@ -18,6 +19,7 @@ export interface ToolContext {
   serverVersion: string;
   getJmapClient(): JmapClient;
   getContactsClient(): ContactsCalendarClient;
+  getSieveClient(): SieveClient;
   getCalDAVClient(): CalDAVCalendarClient | null;
   getWebDAVClient(): WebDAVFilesClient | null;
   /** The file tools' limits and trash folder; read from the environment when absent. */

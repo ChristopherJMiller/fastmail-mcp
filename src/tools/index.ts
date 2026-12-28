@@ -9,6 +9,7 @@ import { getContactToolDefinitions, handleContactTool } from './contacts.js';
 import { getCalendarToolDefinitions, handleCalendarTool } from './calendar.js';
 import { getSystemToolDefinitions, handleSystemTool } from './system.js';
 import { getFileToolDefinitions, handleFileTool } from './files.js';
+import { getSieveToolDefinitions, handleSieveTool } from './sieve.js';
 import { getFilesWriteToolDefinitions, handleFilesWriteTool } from './files-write.js';
 
 type ToolHandler = (name: string, args: any, ctx: ToolContext) => Promise<ToolResult | null>;
@@ -38,6 +39,8 @@ const GROUPS = {
   files: { definitions: getFileToolDefinitions, handler: handleFileTool, needsJmap: false },
   // WebDAV writes (write, mkdir, move, delete-to-trash). Opt-in, and needs files.
   'files-write': { definitions: getFilesWriteToolDefinitions, handler: handleFilesWriteTool, needsJmap: false, optIn: true },
+  // Mail filters. Opt-in and stdio only: they use local files and, for writes, a browser session.
+  sieve: { definitions: getSieveToolDefinitions, handler: handleSieveTool, needsJmap: true, optIn: true },
 } satisfies Record<string, ToolGroupSpec>;
 
 export type ToolGroup = keyof typeof GROUPS;
@@ -55,7 +58,7 @@ function isToolGroup(name: string): name is ToolGroup {
 /**
  * The tool groups FASTMAIL_TOOLS enables: a comma-separated list of group
  * names. Unset (or blank) enables every group except the opt-in ones
- * (files-write), which is the behaviour from before the setting existed. An
+ * (files-write and sieve), which is the behaviour from before the setting existed. An
  * unknown name throws ConfigError, so a typo stops startup instead of
  * silently exposing less (or more) than intended. files-write without files
  * is a ConfigError too: the write tools rely on stat_file and list_files for
@@ -76,6 +79,9 @@ export function enabledToolGroups(env: NodeJS.ProcessEnv = process.env): Readonl
   }
   if (groups.has('files-write') && !groups.has('files')) {
     throw new ConfigError('FASTMAIL_TOOLS: files-write needs files as well (the write tools rely on stat_file and list_files for etags). Use "files,files-write".');
+  }
+  if (groups.has('sieve') && env.FASTMAIL_HTTP_ADDR?.trim()) {
+    throw new ConfigError('FASTMAIL_TOOLS: sieve is for local (stdio) use only and cannot be combined with FASTMAIL_HTTP_ADDR.');
   }
   return groups;
 }

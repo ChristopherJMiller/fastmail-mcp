@@ -23,6 +23,7 @@ import {
   parseICalDateAsUTC,
   parseICalValue,
 } from './ical-parse.js';
+import { type AlertInput, type RecurrenceInput, buildAlarms, buildEventFlag, buildRRule } from './ical-create.js';
 import {
   escapeICalText,
   foldICalLine,
@@ -246,6 +247,10 @@ export class CalDAVCalendarClient {
     transparency?: 'OPAQUE' | 'TRANSPARENT';
     timeZone?: string;
     participants?: Array<{ email: string; name?: string }>;
+    status?: string;
+    privacy?: string;
+    alerts?: AlertInput[];
+    recurrence?: RecurrenceInput;
   }): Promise<string> {
     const client = await this.getClient();
 
@@ -301,6 +306,12 @@ export class CalDAVCalendarClient {
       icalLines.push(`TRANSP:${normalizeTransparency(event.transparency)}`);
     }
 
+    if (event.status !== undefined) icalLines.push(buildEventFlag('STATUS', event.status));
+    if (event.privacy !== undefined) icalLines.push(buildEventFlag('CLASS', event.privacy));
+    if (event.recurrence !== undefined) {
+      icalLines.push(foldICalLine(buildRRule(event.recurrence, event.start, timeZone)));
+    }
+
     // Participant support
     if (event.participants && event.participants.length > 0) {
       // Validate all emails first
@@ -323,6 +334,9 @@ export class CalDAVCalendarClient {
         icalLines.push(foldICalLine(`ATTENDEE${cnParam}:mailto:${p.email}`));
       }
     }
+
+    // Sub-components go after every event property (RFC 5545 §3.6.1).
+    if (event.alerts !== undefined) icalLines.push(...buildAlarms(event.alerts, event.title, this.config.username));
 
     icalLines.push('END:VEVENT');
     icalLines.push('END:VCALENDAR');

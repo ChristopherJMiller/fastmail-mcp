@@ -33,6 +33,11 @@ export function notInAnyMailbox(ids: string[]): any {
   };
 }
 
+/** JMAP wants a UTCDate; a bare date means midnight UTC at its start. */
+function toUtcDate(value: string): string {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00:00Z` : value;
+}
+
 /**
  * Build a JMAP Email/query filter from the high-level filter parameters used by
  * advancedSearch / advancedSearchMetadata.
@@ -52,8 +57,8 @@ export function buildEmailQueryFilter(filters: EmailQueryFilters): any {
   if (filters.to) base.to = filters.to;
   if (filters.subject) base.subject = filters.subject;
   if (filters.hasAttachment !== undefined) base.hasAttachment = filters.hasAttachment;
-  if (filters.after) base.after = filters.after;
-  if (filters.before) base.before = filters.before;
+  if (filters.after) base.after = toUtcDate(filters.after);
+  if (filters.before) base.before = toUtcDate(filters.before);
 
   // Combine mailboxId + requiredMailboxIds, de-dup, preserve insertion order.
   const seenIds = new Set<string>();

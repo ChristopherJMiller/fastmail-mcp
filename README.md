@@ -128,6 +128,7 @@ Tools are grouped by area. `FASTMAIL_TOOLS` takes a comma-separated list of grou
 | `system` | `check_function_availability`, `test_bulk_operations` | API token |
 | `files` | `list_files`, `stat_file`, `read_file`, `find_files` | WebDAV credentials |
 | `files-write` | `write_file`, `create_folder`, `move_file`, `delete_file` (opt-in; needs `files`) | WebDAV credentials |
+| `sieve` | mail filter tools and RFC references (opt-in; stdio only) | API token to read; `--firefox-token` to write or test |
 
 ```bash
 # Only the read-only file tools; no JMAP API token needed:
@@ -136,10 +137,20 @@ export FASTMAIL_TOOLS="files"
 export FASTMAIL_TOOLS="files,files-write"
 ```
 
-- Unset (or blank) means every group except `files-write`, which is the behaviour from before the setting existed. The API token is then required on every call, as before.
+- Unset (or blank) means every group except `files-write` and `sieve`, which is the behaviour from before the setting existed. The API token is then required on every call, as before.
 - `files-write` is never on unless named, and naming it without `files` stops startup: the write tools rely on `stat_file` and `list_files` for the etags that guard an overwrite.
+- `sieve` is never on unless named, and stops startup in HTTP mode: it keeps scripts in local files and writes need a browser session.
 - An unknown group name stops startup.
 - With `FASTMAIL_TOOLS` set, `FASTMAIL_API_TOKEN` is required only if an enabled group needs it, and missing credentials for an enabled group are a startup error instead of a failure on first use.
+
+### Local credential flags
+
+- `--token-file <path>`: read the API token from a file instead of `FASTMAIL_API_TOKEN`.
+- `--firefox-token`: use the Fastmail session you are signed in to in Firefox (needs `sqlite3` on `PATH`). This has your full account access, not a scoped token's. If no session is found, `FASTMAIL_API_TOKEN` is used. Refused in HTTP mode, and its cookies are never sent when `FASTMAIL_ALLOW_UNSAFE_BASE_URL` is set.
+
+### Alongside Fastmail's official MCP server
+
+Fastmail runs its own server at `https://api.fastmail.com/mcp`. To add only what you want from this one, name the groups, for example `FASTMAIL_TOOLS="files,files-write"` or `FASTMAIL_TOOLS="sieve"` with `--firefox-token`.
 
 ### HTTP mode (Streamable HTTP)
 
@@ -219,7 +230,7 @@ You can install this server as an MCP Bundle (MCPB) for Claude Desktop using the
 
 3. Use any of the tools (e.g. `get_recent_emails`).
 
-## Available Tools (55 Default; 56 with `FASTMAIL_ENABLE_TEST_TOOLS`; 4 more with `files-write`)
+## Available Tools (60 Default; 61 with `FASTMAIL_ENABLE_TEST_TOOLS`; 4 more with `files-write`; 6 more with `sieve`)
 
 **Response shape for list/search tools:** the query tools (`list_emails`, `list_emails_metadata`, `search_emails`, `search_emails_metadata`, `get_recent_emails`, `advanced_search`, `advanced_search_metadata`, `list_contacts`, `search_contacts`) return a `{"total", "items"}` JSON envelope — `total` is the server-reported match count, `items` the returned page. When the server reports no total, a bare array is returned. Email results include `mailboxIds` and resolved `mailboxPaths` (e.g. `["Gillhome.org/Catch-All"]`), strip invisible Fastmail padding characters from `preview` and collapse/trim whitespace, drop null/undefined fields, and omit internal `$x-*` keywords. When an unscoped search returns no results but matching messages exist in Trash/Spam, the envelope includes a `notes` array explaining how many were hidden and how to include them (`includeTrashSpam: true`).
 
@@ -333,11 +344,18 @@ Unknown tool parameters are rejected with `InvalidParams` rather than silently i
 - **search_contacts**: Search contacts by name or email
   - Parameters: `query` (required), `limit` (default: 20, max: 100)
 - **create_contact**: Create a new contact (requires read-write contacts scope on the API token)
-  - Parameters: `name` `{given, surname, full}`, `emails` `[{address, label}]`, `phones` `[{number, label}]`, `addresses` `[{full, label}]`, `notes`, `addressBookId` (all optional, but a name or one email is required)
+  - Parameters: `name` `{given, surname, full}`, `emails` `[{address, label}]`, `phones` `[{number, label}]`, `addresses` `[{full, label}]` or separate `{street, locality, region, postcode, country, countryCode}`, `notes`, `company`, `birthday` (YYYY-MM-DD), `addressBookId` (all optional, but a name or one email is required)
 - **update_contact**: Update an existing contact — each provided field **wholly replaces** the stored value (`emails: []` / `phones: []` / `addresses: []` removes them; `notes: ""` clears the note); unspecified fields are untouched
   - Parameters: `contactId` (required), same fields as create, `expectState` (optional JMAP state precondition)
 - **delete_contact**: Permanently delete a contact (cannot be undone)
   - Parameters: `contactId` (required), `expectState` (optional)
+- **list_address_books**: List all address books
+- **list_contact_groups**: List contact groups and their members
+  - Parameters: `limit` (default: 50, max: 200)
+- **create_contact_group**: Create a contact group
+  - Parameters: `name` (required), `memberUids` (optional; contact `uid` values, not ids), `addressBookId` (optional)
+- **add_contact_to_group** / **remove_contact_from_group**: Change a group's members
+  - Parameters: `groupId` (required), `contactUids` (required)
 
 ### Calendar Tools
 
@@ -347,7 +365,7 @@ Unknown tool parameters are rejected with `InvalidParams` rather than silently i
 - **get_calendar_event**: Get a specific calendar event by ID. Returns organizer and participants when available.
   - Parameters: `eventId` (required)
 - **create_calendar_event**: Create a new calendar event. Supports date-only (e.g. `2026-04-01`) for all-day events. DTEND is exclusive per RFC 5545 — a one-day event on April 1 needs `end: "2026-04-02"`. Optional `transparency` (`OPAQUE`/`TRANSPARENT`) sets the iCal TRANSP free/busy flag.
-  - Parameters: `calendarId` (required), `title` (required), `description` (optional), `start` (required, ISO 8601 or date-only), `end` (required, ISO 8601 or date-only), `location` (optional), `transparency` (optional, `OPAQUE`/`TRANSPARENT`), `timeZone` (optional IANA name, e.g. `Europe/London`; tags local `start`/`end` with that TZID so the event keeps its wall-clock time across DST), `participants` (optional array of `{email, name?}`)
+  - Parameters: `calendarId` (required), `title` (required), `description` (optional), `start` (required, ISO 8601 or date-only), `end` (required, ISO 8601 or date-only), `location` (optional), `transparency` (optional, `OPAQUE`/`TRANSPARENT`), `timeZone` (optional IANA name, e.g. `Europe/London`; tags local `start`/`end` with that TZID so the event keeps its wall-clock time across DST), `participants` (optional array of `{email, name?}`), `status` (`confirmed`/`tentative`/`cancelled`), `privacy` (`public`/`private`/`secret`), `alerts` (array of `{minutesBefore, type?}`), `recurrence` (`{frequency, interval?, count? or until?, byDay?, byMonth?, byMonthDay?}`)
 - **update_calendar_event**: Patch an existing calendar event. Preserves all existing data (attendees, reminders, recurrence rules, etc.) not being changed. Omit a field to leave it unchanged; passing an empty or whitespace-only string for `title`, `description`, or `location` is rejected (it won't silently blank the property). To delete `description`, `location`, or `transparency`, list them in `clearFields`. Floating times (no Z/offset) preserve the original timezone. WARNING: providing `participants` replaces ALL existing attendee data; `participants: []` removes all attendees (and the now-orphaned ORGANIZER).
   - Parameters: `eventId` (required), `title`, `description`, `start`, `end`, `location`, `transparency` (`OPAQUE`/`TRANSPARENT`), `timeZone` (IANA name; applies to `start`/`end` passed in the same call), `participants` (array of `{email, name?}`), `clearFields` (array of `"description"`/`"location"`/`"transparency"` to delete), `confirmRecurring` (boolean)
 - **delete_calendar_event**: Delete a calendar event by UID or exact object URL. If a UID matches events in multiple calendars the call is rejected as ambiguous; pass the exact URL to pick one. Deleting a recurring event removes the entire series and requires `confirmRecurring: true`.
@@ -386,6 +404,22 @@ These tools read the storage configured with `FASTMAIL_WEBDAV_*` (see [WebDAV fi
 | `FASTMAIL_PDF_MAX_PAGES` | 200 | later pages are not read |
 | `FASTMAIL_PDF_MAX_CHARS` | 200000 | the text is cut here |
 | `FASTMAIL_PDF_TIMEOUT_MS` | 20000 | then the worker is terminated |
+
+### Sieve Filter Tools (`sieve`)
+
+Off unless `FASTMAIL_TOOLS` lists `sieve`. Only the three custom blocks are writable; Fastmail generates the rest from your settings. Pulled files go to `~/.cache/fastmail-mcp/sieve` (or `FASTMAIL_SIEVE_DIR`), readable only by you.
+
+- **pull_sieve_filters**: Save every block to local files, replacing earlier copies
+- **push_sieve_filters**: Replace custom blocks with the local files
+  - Parameters: `blocks` (required; `custom-start`, `custom-middle`, `custom-end`)
+- **list_sieve_rules**: Summarise the rules made in Fastmail settings
+- **get_sieve_blocks**: Get every raw block
+- **update_sieve_block**: Replace one custom block
+  - Parameters: `block` (required; `sieveAtStart`, `sieveAtMiddle`, `sieveAtEnd`), `content` (required; empty clears it)
+- **test_sieve_script**: Run a script against a test email without changing any filter
+  - Parameters: `sieveScript` (default: the pulled files), `rawEmail` (optional)
+
+The RFC for each Sieve capability is available as an MCP resource, `sieve-rfc://{capability}`.
 
 ### File Write Tools (WebDAV, `files-write`)
 

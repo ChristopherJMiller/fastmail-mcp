@@ -15,6 +15,7 @@ function contextFor(client: WebDAVFilesClient | null, pdf?: Partial<PdfLimits>):
     serverVersion: 'test',
     getJmapClient: () => { throw new Error('JMAP must not be used by file tools'); },
     getContactsClient: () => { throw new Error('JMAP must not be used by file tools'); },
+    getSieveClient: () => { throw new Error('JMAP must not be used by file tools'); },
     getCalDAVClient: () => null,
     getWebDAVClient: () => client,
     ...(pdf && { getFilesConfig: () => ({ ...FILES_CONFIG_DEFAULTS, pdf: { ...FILES_CONFIG_DEFAULTS.pdf, ...pdf } }) }),

@@ -70,7 +70,7 @@ export async function handleSystemTool(name: string, args: any, ctx: ToolContext
         },
         contacts: {
           available: !!session.capabilities['urn:ietf:params:jmap:contacts'],
-          functions: ['list_contacts', 'get_contact', 'search_contacts', 'create_contact', 'update_contact', 'delete_contact'],
+          functions: ['list_contacts', 'get_contact', 'search_contacts', 'create_contact', 'update_contact', 'delete_contact', 'list_address_books', 'list_contact_groups', 'create_contact_group', 'add_contact_to_group', 'remove_contact_from_group'],
           note: session.capabilities['urn:ietf:params:jmap:contacts']
             ? 'Contacts are available. Write tools (create/update/delete) additionally require the API token to have read-write contacts scope.'
             : 'Contacts access not available - may require enabling in Fastmail account settings',

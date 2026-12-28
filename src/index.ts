@@ -4,6 +4,9 @@ import { Server, ProtocolError, ProtocolErrorCode } from '@modelcontextprotocol/
 import { FastmailAuth, FastmailConfig } from './auth.js';
 import { JmapClient, PostSendCleanupError } from './jmap-client.js';
 import { ContactsCalendarClient } from './contacts-calendar.js';
+import { SieveClient } from './sieve-client.js';
+import { listSieveResourceTemplates, listSieveResources, readSieveResource } from './sieve-reference.js';
+import { loadLocalCredentials } from './local-credentials.js';
 import { CalDAVCalendarClient } from './caldav-client.js';
 import { WebDAVFilesClient } from './webdav-files-client.js';
 import { HiddenPathError, parseHiddenPaths } from './webdav-paths.js';
@@ -29,6 +32,7 @@ export const SERVER_VERSION = '1.17.3';
 
 let jmapClient: JmapClient | null = null;
 let contactsCalendarClient: ContactsCalendarClient | null = null;
+let sieveClient: SieveClient | null = null;
 let caldavClient: CalDAVCalendarClient | null = null;
 let webdavClient: WebDAVFilesClient | null = null;
 
@@ -50,6 +54,11 @@ function getAuthConfig(): FastmailConfig {
   // error string is scrubbed even if it doesn't match the token-shape pattern.
   registerSecret(apiToken);
 
+  // Set by --firefox-token. Each cookie value is a credential of its own.
+  const cookies = process.env.FASTMAIL_COOKIES?.trim() || undefined;
+  registerSecret(cookies);
+  for (const cookie of cookies?.split('; ') ?? []) registerSecret(cookie.slice(cookie.indexOf('=') + 1));
+
   const baseInfo = findEnvValue([
     'FASTMAIL_BASE_URL',
     'USER_CONFIG_FASTMAIL_BASE_URL',
@@ -65,7 +74,7 @@ function getAuthConfig(): FastmailConfig {
   ]);
   const allowUnsafeBaseUrl = unsafeInfo.value === 'true' || unsafeInfo.value === '1';
 
-  return { apiToken, baseUrl: baseInfo.value, allowUnsafeBaseUrl };
+  return { apiToken, baseUrl: baseInfo.value, allowUnsafeBaseUrl, cookies };
 }
 
 function initializeClient(): JmapClient {
@@ -86,6 +95,11 @@ function initializeContactsCalendarClient(): ContactsCalendarClient {
   const auth = new FastmailAuth(getAuthConfig());
   contactsCalendarClient = new ContactsCalendarClient(auth);
   return contactsCalendarClient;
+}
+
+function initializeSieveClient(): SieveClient {
+  sieveClient ??= new SieveClient(new FastmailAuth(getAuthConfig()));
+  return sieveClient;
 }
 
 function initializeCalDAVClient(): CalDAVCalendarClient | null {
@@ -166,6 +180,7 @@ const toolContext: ToolContext = {
   serverVersion: SERVER_VERSION,
   getJmapClient: initializeClient,
   getContactsClient: initializeContactsCalendarClient,
+  getSieveClient: initializeSieveClient,
   getCalDAVClient: initializeCalDAVClient,
   getWebDAVClient: initializeWebDAVClient,
 };
@@ -176,6 +191,9 @@ const toolContext: ToolContext = {
  * (stateless). The Fastmail clients above are shared by every instance.
  */
 export function createServer(): Server {
+  // The Sieve references are offered only alongside the Sieve tools. A bad
+  // FASTMAIL_TOOLS value is reported by runServer, not while importing.
+  const sieve = /(?:^|,)\s*sieve\s*(?:,|$)/i.test(process.env.FASTMAIL_TOOLS ?? '');
   const instance = new Server(
     {
       name: 'fastmail-mcp',
@@ -184,10 +202,16 @@ export function createServer(): Server {
     {
       capabilities: {
         tools: {},
+        ...(sieve && { resources: {} }),
       },
     }
   );
   registerToolHandlers(instance);
+  if (sieve) {
+    instance.setRequestHandler('resources/list', async () => ({ resources: listSieveResources() }));
+    instance.setRequestHandler('resources/templates/list', async () => ({ resourceTemplates: listSieveResourceTemplates() }));
+    instance.setRequestHandler('resources/read', async (request) => readSieveResource(request.params.uri));
+  }
   return instance;
 }
 
@@ -372,6 +396,7 @@ async function runHttpServer(rawAddr: string, groups: ReadonlySet<ToolGroup>): P
 }
 
 async function runServer() {
+  loadLocalCredentials(process.argv.slice(2));
   const groups = enabledToolGroups();
   const httpAddr = process.env.FASTMAIL_HTTP_ADDR?.trim();
   if (httpAddr) {

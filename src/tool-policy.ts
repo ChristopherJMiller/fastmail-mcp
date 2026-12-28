@@ -66,6 +66,11 @@ const READ_ONLY_TOOLS = [
   'stat_file',
   'read_file',
   'find_files',
+  'list_address_books',
+  'list_contact_groups',
+  'list_sieve_rules',
+  'get_sieve_blocks',
+  'test_sieve_script',
 ];
 
 const ADDITIVE_TOOLS = [
@@ -73,6 +78,7 @@ const ADDITIVE_TOOLS = [
   'create_draft',
   'create_contact',
   'create_calendar_event',
+  'create_contact_group',
 ];
 
 const ADDITIVE_IDEMPOTENT_TOOLS = [
@@ -82,6 +88,7 @@ const ADDITIVE_IDEMPOTENT_TOOLS = [
   'bulk_mark_read',
   'bulk_pin',
   'bulk_add_labels',
+  'add_contact_to_group',
 ];
 
 const DESTRUCTIVE_TOOLS = [
@@ -103,6 +110,11 @@ const DESTRUCTIVE_TOOLS = [
   'bulk_delete',
   'bulk_remove_labels',
   'test_bulk_operations',
+  'remove_contact_from_group',
+  // Overwrites local edits to the pulled files.
+  'pull_sieve_filters',
+  'push_sieve_filters',
+  'update_sieve_block',
 ];
 
 // The files-write group, classified one by one. Each tool refuses rather than
@@ -149,6 +161,8 @@ export const CONFIRM_GATED_TOOLS: ReadonlySet<string> = new Set([
   // Gated only when overwrite is true.
   'write_file',
   'delete_file',
+  'push_sieve_filters',
+  'update_sieve_block',
 ]);
 
 /**
