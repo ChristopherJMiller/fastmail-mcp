@@ -6,9 +6,10 @@ import type { FastmailAuth } from './auth.js';
 import { JmapClient, type JmapRequest, type JmapResponse, type JmapSession } from './jmap-client.js';
 import { jmapFetch } from './jmap-transport.js';
 
-// Sieve mail filters over Fastmail's vendor JMAP methods. SieveBlocks/set and
+// Sieve mail filters over Fastmail's vendor JMAP methods. An API token's session
+// does not offer them, so even reads need --firefox-token. SieveBlocks/set and
 // SieveTest/test only answer a browser session (cookies plus the trusted-client
-// header), so writes and tests need --firefox-token; an API token is not enough.
+// header) as well.
 
 export interface SieveBlocks {
   id: string;

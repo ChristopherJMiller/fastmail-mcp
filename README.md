@@ -128,7 +128,7 @@ Tools are grouped by area. `FASTMAIL_TOOLS` takes a comma-separated list of grou
 | `system` | `check_function_availability`, `test_bulk_operations` | API token |
 | `files` | `list_files`, `stat_file`, `read_file`, `find_files` | WebDAV credentials |
 | `files-write` | `write_file`, `create_folder`, `move_file`, `delete_file` (opt-in; needs `files`) | WebDAV credentials |
-| `sieve` | mail filter tools and RFC references (opt-in; stdio only) | API token to read; `--firefox-token` to write or test |
+| `sieve` | mail filter tools and RFC references (opt-in; stdio only) | `--firefox-token` (Fastmail does not offer Sieve to API tokens) |
 
 ```bash
 # Only the read-only file tools; no JMAP API token needed:
